@@ -268,20 +268,19 @@ def run_backfill(
                 print("[ai-backfill] accused:", json.dumps(summary["accused"]), flush=True)
         else:
             print(f"\n===== per-FIR AI backfill run_id={run_id} =====\n", flush=True)
-            drug_client = (
-                OllamaDrugClient(ai["host"], ai["model"], ai["timeout"])
-                if drugs else None
-            )
-            accused_client = (
-                OllamaAccusedClient(ai["host"], ai["model"], ai["timeout"])
-                if accused else None
-            )
+            # drug_client/accused_client=None: run_per_fir_ai_backfill then
+            # builds one client per ai["worker_hosts"] entry itself for true
+            # round-robin GPU fan-out. Passing a pre-built single client here
+            # (bound only to ai["host"], i.e. worker_hosts[0]) would silently
+            # override that fan-out and pin every call onto one worker/GPU
+            # regardless of how many are configured -- this previously
+            # happened and left a second configured GPU fully idle.
             stats = run_per_fir_ai_backfill(
                 conn,
                 run_id,
                 drug_kb_obj.items,
-                drug_client=drug_client,
-                accused_client=accused_client,
+                drug_client=None,
+                accused_client=None,
                 settings=ai,
                 drug_kb_obj=drug_kb_obj,
                 do_drugs=drugs,
