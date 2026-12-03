@@ -265,18 +265,41 @@ def classify_invalid_literal(text):
     return None
 
 
+# A whole value that is a bare number ("8000"), a 10-digit Indian mobile
+# number optionally with a "+91"/"91" prefix ("7013625594", "+91
+# 9876543210" -- reuses _PHONE_RE, the SAME pattern already trusted to
+# strip a phone number glued onto a real name, so a value recognized
+# here is held to an identical bar), or a digit-plus-unit quantity/count
+# description ("80 packs"). Confirmed real records (V2 persons_source):
+# "7013625594", "7675887886", "8000", "80 packs" -- none of these is a
+# person's name. Checked only as a WHOLE-value match, same discipline as
+# the invalid-literal and role-only checks below: "Ravi 9876543210" or
+# "2 Bhai" keep their real name content and are never touched here.
+_WHOLE_NUMERIC_RE = re.compile(r"^\d+$")
+_QUANTITY_UNIT_WORDS = (
+    "packs?", "pkts?", "packets?", "kgs?", "grams?", "gms?", "gm",
+    "bottles?", "units?", "pieces?", "pcs?", "nos?", "bags?",
+    "sachets?", "tablets?", "strips?", "litres?", "liters?", "ltrs?",
+    "boxes?", "cases?",
+)
+_WHOLE_QUANTITY_RE = re.compile(
+    r"^\d+\s*(?:" + "|".join(_QUANTITY_UNIT_WORDS) + r")\.?$", re.IGNORECASE,
+)
+
+
 def classify_noise_only(text):
     """Does `text` -- already past alias/relationship/role/nationality
     extraction -- consist ENTIRELY of recognized non-name content, so
     that returning it as a "cleaned" name would just be redisplaying
-    noise? Checks the fixed invalid-literal list, then a whole-value
-    match against a bare (unparenthesized) occupation/role phrase with
-    nothing else alongside it -- e.g. the record's ENTIRE Full Name is
-    "Medical Shop Owner" or "Absconding" with no name at all. Never a
-    partial match: real content alongside the noise (e.g. "Anil
-    (Supplier)", already reduced to "Anil" by the time this runs) is NOT
-    noise-only, so this never fires for it. Returns a reason string, or
-    None when real name content is present."""
+    noise? Checks the fixed invalid-literal list, a whole-value match
+    against a bare (unparenthesized) occupation/role phrase with nothing
+    else alongside it -- e.g. the record's ENTIRE Full Name is "Medical
+    Shop Owner" or "Absconding" with no name at all -- and a whole-value
+    numeric/phone-number/quantity match (see above). Never a partial
+    match: real content alongside the noise (e.g. "Anil (Supplier)",
+    already reduced to "Anil" by the time this runs) is NOT noise-only,
+    so this never fires for it. Returns a reason string, or None when
+    real name content is present."""
     if not text or not text.strip():
         return "empty"
     literal = classify_invalid_literal(text)
@@ -285,6 +308,8 @@ def classify_noise_only(text):
     bare = re.sub(r"^[(\[{]+|[)\]}]+$", "", text.strip()).strip().lower()
     if bare in _ROLE_PHRASES:
         return "role_only"
+    if _WHOLE_NUMERIC_RE.match(bare) or _PHONE_RE.fullmatch(bare) or _WHOLE_QUANTITY_RE.match(bare):
+        return "numeric_or_quantity_only"
     return None
 
 
@@ -341,6 +366,12 @@ _ACCUSED_LABEL_RE = re.compile(
 # concern, or genuinely part of other data, never guessed at here).
 _BARE_NUMERIC_PREFIX_RE = re.compile(r"^\s*0*\d{1,2}\s*[.)]{1,2}\s*")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[-\s]?)?[6-9]\d{9}(?!\d)")
+# Accused-number prefix separated from the name by a hyphen instead of
+# ")"/"."/":"/whitespace -- "A1-Gantala Konda", "A-2-Ramesh Kumar".
+# Requires a LETTER immediately after the hyphen so a digit ("A1-25") or
+# nothing plausible left behind never gets guessed at here -- see
+# _strip_noise's own comment at its call site.
+_ACODE_HYPHEN_NAME_RE = re.compile(r"^A-?\d+-(?=[A-Za-z])", re.IGNORECASE)
 
 
 def _strip_noise(name):
@@ -375,6 +406,14 @@ def _strip_noise(name):
     # A code appearing mid-string is left alone: that is multi_accused.py's
     # multi-person-pack evidence, never this module's concern.
     name = re.sub(r"^A-?\d+[)\.:\s]+", "", name, flags=re.IGNORECASE)
+    # Same accused-number prefix, but separated from the name by a
+    # hyphen instead of ")"/"."/":"/whitespace -- "A1-Gantala Konda"
+    # (confirmed real V1 record, 7 occurrences). Only matches when a
+    # LETTER immediately follows the hyphen, so a value where that
+    # would be ambiguous ("A1-25", "A1-" with nothing after) is left for
+    # clean_full_name's own empty/too-short safety net to fall back on,
+    # rather than guessed at here.
+    name = _ACODE_HYPHEN_NAME_RE.sub("", name)
     name = re.sub(r"\s+and\s+others\s*$", "", name, flags=re.IGNORECASE)
     name = re.sub(r"\s*\([^)]*receiver[^)]*\)\s*", "", name, flags=re.IGNORECASE)
     name = re.sub(r"\s*\([^)]*drug\s+peddler[^)]*\)\s*", "", name, flags=re.IGNORECASE)

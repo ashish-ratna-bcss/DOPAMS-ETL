@@ -1210,6 +1210,91 @@ def test_review_flags_are_non_destructive_signals_only():
     assert ordinary["review_flags"] == []
 
 
+def test_accused_code_hyphen_name_variant_stripped():
+    """Confirmed gap (V1/V2 edge-case audit, 7 real V1 records): the
+    existing A-code strip only recognized ")"/"."/":"/whitespace as the
+    separator between the accused number and the name, so a hyphen
+    separator with no space -- "A1-Gantala Konda" -- passed through
+    completely untouched."""
+    assert clean_person_names("A1-Gantala Konda")["cleaned_full_name"] == "Gantala Konda"
+    # A second, differently-shaped example: hyphen both before AND after
+    # the digit.
+    assert clean_person_names("A-2-Ramesh Kumar")["cleaned_full_name"] == "Ramesh Kumar"
+
+    # Existing supported formats (space/dot/colon/paren separators) keep
+    # working exactly as before.
+    assert clean_person_names("A-1: Md.Khaleel")["cleaned_full_name"] == "Md.Khaleel"
+    assert clean_person_names("A1 Nyalakonda Deekshith")["cleaned_full_name"] == "Nyalakonda Deekshith"
+    assert clean_person_names("A-1) Cheekati Srinivas")["cleaned_full_name"] == "Cheekati Srinivas"
+
+    # A legitimate name/initial beginning with "A" -- no digit follows
+    # the "A", so the accused-number pattern never matches at all.
+    assert clean_person_names("Akash Reddy")["cleaned_full_name"] == "Akash Reddy"
+    assert clean_person_names("A. Ramesh")["cleaned_full_name"] == "A. Ramesh"
+
+    # Raw source value is preserved unchanged regardless of cleaning.
+    assert clean_person_names("A1-Gantala Konda")["raw_full_name"] == "A1-Gantala Konda"
+
+    # Ambiguous: nothing plausible (a single letter) is left once the
+    # prefix is stripped -- the existing too-short safety net in
+    # clean_full_name falls back to the untouched original rather than
+    # guessing, exactly as it already does for other over-stripped cases.
+    assert clean_person_names("A1-X")["cleaned_full_name"] == "A1-X"
+
+
+def test_whole_value_numeric_phone_and_quantity_marked_unidentified():
+    """Confirmed gap (V1/V2 edge-case audit, real V2 persons_source
+    records): a bare number, a 10-digit phone number, or a digit+unit
+    quantity description stored as the ENTIRE Full Name value was
+    previously accepted as a successfully "identified" person name --
+    clean_full_name's own empty-after-strip safety net (designed to
+    protect against OVER-stripping real name content) was instead
+    masking the fact that the ORIGINAL value was never a name to begin
+    with."""
+    phone1 = clean_person_names("7013625594")
+    assert phone1["cleaned_full_name"] is None
+    assert phone1["name_identified"] is False
+    assert phone1["unidentified_reason"] == "numeric_or_quantity_only"
+    assert phone1["raw_full_name"] == "7013625594"
+
+    phone2 = clean_person_names("7675887886")
+    assert phone2["cleaned_full_name"] is None
+    assert phone2["unidentified_reason"] == "numeric_or_quantity_only"
+
+    numeric = clean_person_names("8000")
+    assert numeric["cleaned_full_name"] is None
+    assert numeric["name_identified"] is False
+    assert numeric["unidentified_reason"] == "numeric_or_quantity_only"
+
+    quantity = clean_person_names("80 packs")
+    assert quantity["cleaned_full_name"] is None
+    assert quantity["name_identified"] is False
+    assert quantity["unidentified_reason"] == "numeric_or_quantity_only"
+
+    # A formatted phone-shaped value (country-code prefix) is caught the
+    # same way.
+    formatted_phone = clean_person_names("+91 9876543210")
+    assert formatted_phone["cleaned_full_name"] is None
+    assert formatted_phone["unidentified_reason"] == "numeric_or_quantity_only"
+
+    # A legitimate name is never affected merely for containing digits --
+    # the whole-value check only fires when there is no name content at
+    # all alongside the number.
+    name_with_phone = clean_person_names("Aakula Harith Saranga-9959075757")
+    assert name_with_phone["cleaned_full_name"] == "Aakula Harith Saranga"
+    assert name_with_phone["name_identified"] is True
+
+    # Valid initials and short names remain accepted exactly as before.
+    initial = clean_person_names("A")
+    assert initial["cleaned_full_name"] == "A"
+    assert initial["name_identified"] is True
+
+    # Existing placeholder handling is unaffected.
+    placeholder = clean_person_names("Unknown")
+    assert placeholder["cleaned_full_name"] is None
+    assert placeholder["unidentified_reason"] == "invalid_literal"
+
+
 #   The 10 "Regular ETL regression tests" below prove the regular ETL3
 #   pipeline (etl3/enrichment/runner.py -> project.py -> names.py /
 #   multi_accused.py) actually uses the latest enrichment logic end to
