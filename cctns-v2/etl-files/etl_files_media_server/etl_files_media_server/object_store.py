@@ -165,7 +165,9 @@ class ObjectStore:
         exists, size = self.object_exists(key)
         if not exists:
             return UploadResult(ok=False, key=key, error="upload did not confirm on HEAD after PUT")
-        if expected_size and size != expected_size:
+        if size == 0:
+            return UploadResult(ok=False, key=key, size=size, error="upload confirmed but object is 0 bytes")
+        if expected_size is not None and size != expected_size:
             return UploadResult(
                 ok=False,
                 key=key,
