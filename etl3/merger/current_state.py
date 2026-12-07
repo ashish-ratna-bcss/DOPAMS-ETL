@@ -251,7 +251,21 @@ def _is_in_bulk_window(source_system, ts, exclusions):
 
 class UnifiedBatchWriter:
     """Batches all upserts + change_log entries for one *_unified table into
-    a single load, single bulk upsert, and single bulk change_log insert."""
+    a single load, then a bounded sequence of chunked bulk upserts and
+    matching bulk change_log inserts (see flush()).
+
+    flush() commits after each chunk. A dropped connection mid-flush (seen
+    in production as `psycopg2.OperationalError: SSL connection has been
+    closed unexpectedly` on a multi-thousand-row media_unified batch) then
+    only loses the one in-flight chunk, not the whole batch -- a restart's
+    fresh _load_existing() sees every already-committed pk as up to date, so
+    add()'s timestamp ordering naturally skips re-sending it. Callers must
+    not rely on being able to conn.rollback() a flush(): once any chunk
+    commits, that part of the batch is durable regardless of what happens
+    to later chunks or to the rest of the caller's transaction.
+    """
+
+    _FLUSH_CHUNK_SIZE = 500
 
     def __init__(self, conn, unified_table: str, unified_pk_col: str, entity: str):
         self.conn = conn
@@ -373,49 +387,71 @@ class UnifiedBatchWriter:
             self._obs_ids[pk_value] = observation_id
 
     def flush(self):
-        if self._pending_change_log:
-            with self.conn.cursor() as cur:
-                execute_values(
-                    cur,
-                    """
-                    INSERT INTO change_log
-                        (entity, unified_id, field, old_value, new_value, observed_at,
-                         source_system, source_run_id, change_classification)
-                    VALUES %s
-                    """,
-                    self._pending_change_log,
-                )
+        if not self._pending_rows and not self._pending_change_log:
+            return dict(self.counts)
 
-        if self._pending_rows:
-            rows = list(self._pending_rows.values())
-            columns = list(rows[0].keys())
-            # every row must have the same column set for execute_values;
-            # fill any missing with None (can happen if two calls to add()
-            # used field_maps with different optional columns -- not
-            # expected in this phase's usage, defensive only)
-            all_cols = set()
-            for r in rows:
-                all_cols.update(r.keys())
-            columns = [self.unified_pk_col] + sorted(c for c in all_cols if c != self.unified_pk_col)
+        # Group change_log entries by pk so each chunk commits its own rows
+        # and their matching audit entries together -- never a row without
+        # its change_log entry, or vice versa.
+        change_log_by_pk: dict = {}
+        for entry in self._pending_change_log:
+            change_log_by_pk.setdefault(entry[1], []).append(entry)
+
+        pks = list(self._pending_rows.keys())
+        # every row must have the same column set for execute_values; fill
+        # any missing with None (can happen if two calls to add() used
+        # field_maps with different optional columns -- not expected in
+        # this phase's usage, defensive only)
+        all_cols = set()
+        for r in self._pending_rows.values():
+            all_cols.update(r.keys())
+        columns = [self.unified_pk_col] + sorted(c for c in all_cols if c != self.unified_pk_col)
+        update_set = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c != self.unified_pk_col)
+        update_set += ", computed_at = now()"
+        insert_sql = f"""
+            INSERT INTO {self.unified_table} ({", ".join(columns)})
+            VALUES %s
+            ON CONFLICT ({self.unified_pk_col}) DO UPDATE SET {update_set}
+        """
+        change_log_sql = """
+            INSERT INTO change_log
+                (entity, unified_id, field, old_value, new_value, observed_at,
+                 source_system, source_run_id, change_classification)
+            VALUES %s
+        """
+
+        chunk_size = self._FLUSH_CHUNK_SIZE
+        for start in range(0, len(pks), chunk_size):
+            chunk_pks = pks[start:start + chunk_size]
+            chunk_change_log = [
+                e for pk in chunk_pks for e in change_log_by_pk.pop(pk, [])
+            ]
+            if chunk_change_log:
+                with self.conn.cursor() as cur:
+                    execute_values(cur, change_log_sql, chunk_change_log)
             values = [
                 tuple(
-                    json.dumps(r.get(c)) if isinstance(r.get(c), dict) else r.get(c)
+                    json.dumps(self._pending_rows[pk].get(c))
+                    if isinstance(self._pending_rows[pk].get(c), dict)
+                    else self._pending_rows[pk].get(c)
                     for c in columns
                 )
-                for r in rows
+                for pk in chunk_pks
             ]
-            update_set = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c != self.unified_pk_col)
-            update_set += ", computed_at = now()"
             with self.conn.cursor() as cur:
-                execute_values(
-                    cur,
-                    f"""
-                    INSERT INTO {self.unified_table} ({", ".join(columns)})
-                    VALUES %s
-                    ON CONFLICT ({self.unified_pk_col}) DO UPDATE SET {update_set}
-                    """,
-                    values,
-                )
+                execute_values(cur, insert_sql, values)
+            self.conn.commit()
+
+        # Cannot happen given add()'s invariants (every change_log entry it
+        # appends has a pk it also just wrote to _pending_rows in the same
+        # call) -- flushed defensively so no audit entry is ever silently
+        # dropped if that invariant is ever broken by a future change.
+        leftover = [e for entries in change_log_by_pk.values() for e in entries]
+        if leftover:
+            with self.conn.cursor() as cur:
+                execute_values(cur, change_log_sql, leftover)
+            self.conn.commit()
+
         return dict(self.counts)
 
 
