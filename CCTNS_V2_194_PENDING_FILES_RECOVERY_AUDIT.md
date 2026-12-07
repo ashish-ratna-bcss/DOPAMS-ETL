@@ -1,6 +1,6 @@
 # CCTNS V2 — 194 Pending Files: Read-Only Recovery Audit
 
-Date: 2026-12-07. Read-only investigation only — no production database rows were modified, and no retry/recovery script was executed. All counts below were queried live from `cctns-v2.file_media_bookkeeping` and cross-checked directly against the live MinIO bucket; nothing here is taken from the proposed plan's numbers without independent verification.
+Date: 2026-12-07. Started as a read-only investigation; Sections 1-6 are read-only. Section 7 documents the subsequent, explicitly-authorized Step 3/4 recovery run, which did write to the database (22 rows) and upload real files to MinIO — every write is itemized and independently re-verified below. All counts were queried live from `cctns-v2.file_media_bookkeeping` and cross-checked directly against the live MinIO bucket; nothing here is taken from the proposed plan's numbers without independent verification.
 
 ## 1. Verified current counts
 
@@ -81,18 +81,43 @@ Performed real (but read-only) `GET` requests against the source DOPAMS files AP
 
 All 21 are genuinely non-empty real files (149 KB – 19.6 MB) — this confirms the source API simply serves these particular files without a `Content-Length` header (likely chunked transfer), which is unrelated to the bug and would have gone through `upload_and_confirm()` correctly regardless, since the fix no longer depends on `expected_size` to catch an empty upload. These 21 are genuine recovery candidates for Step 3/4.
 
-**Not yet done**: Step 3 (controlled recovery script) and Step 4 (run the existing downloader for the recoverable set) have not been run. With the bug fixed (and now actually deployed to production), the 12 placeholders cleared, and the 181 revalidated, both are safe to proceed with. The 1 rate-limited row should simply be re-checked once before Step 3/4, not treated as a new category.
+**The 1 rate-limited row and the 12 placeholder-cleaned rows were re-checked** (same read-only, body-length-verified method) before Step 3/4 was scoped:
 
-## 6. Classification table requested by the plan — current state
+| file_id | Re-check result |
+|---|---|
+| 12 placeholder-cleaned rows (section 3) | **Still HTTP 200 with a genuinely empty (0-byte) body.** The source still has nothing real for these — confirms the earlier cleanup was correct, and these are *not* recoverable today. Left untouched (still `is_downloaded=false`, original error text) pending the source fixing its data. |
+| `ef7a03e6-...` (the 1 rate-limited row) | Resolved cleanly to **HTTP 400** on retry — joins the confirmed-dead set (159 → 160 of the 181). |
+| `7c963299-...` (the 1 "genuinely missing" row from the 13, not part of the 181) | **Now HTTP 200 with a real 19,556,644-byte PDF body.** Unexpectedly recoverable on retry despite 5 prior failed attempts — added to the Step 3/4 target set. |
+
+**Final confirmed-recoverable set for Step 3/4: 22 records** (the 21 above + `7c963299-...`).
+
+## 7. Step 3/4 — Controlled recovery run — DONE
+
+**Step 3**: Wrote `recover_scoped_files.py`, a standalone script that only ever acts on an explicit, hand-built list of `{file_id, source_type, source_field}` passed in on the command line — it never derives its own target set from a query, so it cannot accidentally widen scope. Defaults to dry-run (reports what it would do, zero writes). Even in `--apply` mode, it re-checks each row's live `is_downloaded` flag immediately before acting and unconditionally skips any row already `TRUE` — belt-and-suspenders against touching anything outside the given 22. For the real download/upload, it calls the actual production `FilesMediaServerETL.download_single_file()` from `main.py` directly (same rate limiter, same retry/backoff, same `upload_and_confirm()` call now carrying the fix) rather than reimplementing any of that logic, so behavior is identical to a normal production downloader run — just scoped to these 22 rows. Every row's plan and (in apply mode) result is written to a timestamped JSONL audit log.
+
+Dry run against all 22 confirmed each was still eligible (`is_downloaded=false`, none already recovered by anything else in the meantime) and made zero writes, as expected.
+
+**Step 4**: Ran `--apply` for real against the 22. Result: **22/22 succeeded**, using the production code path end to end — same `103.164.200.184:3000` source API, same MinIO bucket, same rate limit (12s/request, ~4.5 min total).
+
+**Independent post-run validation** (not just trusting the script's own "OK" output):
+
+| Check | Result |
+|---|---|
+| DB: all 22 rows `is_downloaded=TRUE`, `download_error IS NULL` | **Confirmed** — read-only re-query, 0 anomalies |
+| MinIO: all 22 expected keys exist with `size > 0` | **Confirmed** — re-checked via `find_by_prefix`, every size matches exactly what the download log reported (e.g. `51c46881-...` and `7c963299-...` both 19,556,644 bytes) |
+
+No row outside this explicit 22-record list was touched. The 12 still-empty-at-source rows and the 1 now-confirmed-400 row were left exactly as they were — no DB writes, no MinIO changes — since they are not currently recoverable.
+
+## 8. Classification table requested by the plan — final state
 
 | Classification | Count | Status |
 |---|---|---|
-| Permanent source error (HTTP 400) — revalidated, still 400 | 159 | **Confirmed via live re-check (Step 1)** |
-| Permanent source error — revalidated, now recoverable (200, confirmed non-empty) | 21 | **New finding** — real recovery candidates for Step 3/4 |
-| Permanent source error — rate-limited mid-revalidation (429) | 1 | Needs one retry, not yet reclassified |
-| Attempt-exhausted / sync-reconciliation | 13 | Counted and individually inspected (section 3) |
-| — of which: silently placeholder-corrupted in MinIO (0 bytes) | 12 | Cleaned up (section 4) |
-| — of which: genuinely absent from MinIO | 1 | Confirmed missing, real recovery candidate |
-| Already downloaded (unaffected) | 59,947 | Confirmed, out of scope |
+| Permanent source error (HTTP 400) — confirmed still 400 (159 + the 1 that resolved from rate-limited) | 160 | Confirmed dead at source, left untouched |
+| Permanent source error — recovered via Step 3/4 (downloaded + uploaded to MinIO) | 21 | **DONE** — `is_downloaded=TRUE`, verified in DB + MinIO |
+| Attempt-exhausted / sync-reconciliation — still empty at source (12 placeholder-cleaned rows) | 12 | Confirmed not recoverable today; left untouched, revisit later |
+| Attempt-exhausted / sync-reconciliation — recovered via Step 3/4 (the 1 genuinely-missing row) | 1 | **DONE** — `is_downloaded=TRUE`, verified in DB + MinIO (19.6 MB PDF) |
+| Already downloaded (pre-existing + 22 recovered this session) | 59,969 | Confirmed |
 | No attachment (flagged `is_empty`) | 119,266 | Confirmed, out of scope |
 | No attachment (never attempted, unflagged — minor gap) | 295 | Confirmed, low priority, not part of the 194 |
+
+**Net result of this engagement**: of the original 194 pending records, **22 are now fully recovered** (real files in MinIO, DB rows updated), **172 remain confirmed not recoverable today** (160 permanent 400s + 12 still-empty-at-source) because the source system itself has no usable data for them — not an ETL defect. The underlying bug that could have silently corrupted a retry (`upload_and_confirm()`'s truthy-check defect) is fixed and deployed to production, so any future retry of the 172 will fail safely (explicit error) rather than silently writing a 0-byte object.
