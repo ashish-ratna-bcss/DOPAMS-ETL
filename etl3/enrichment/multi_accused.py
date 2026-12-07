@@ -16,8 +16,8 @@ alone.
 single record it was found on. It never creates a person or a segment --
 CCTNS gives no name for an unnamed co-accused, so none is invented.
 
-Accused-code markers (``A-1``, ``A1)``, ``A-1:``) ARE treated as split
-evidence (extended per DOPAMS_ETL3_NAME_CLEANING_EDGE_CASE_AUDIT.md /
+Accused-code markers (``A-1``, ``A1)``, ``A-1:``, ``A1-``) ARE treated as
+split evidence (extended per DOPAMS_ETL3_NAME_CLEANING_EDGE_CASE_AUDIT.md /
 the follow-up implementation task), under the exact same guards already
 proven safe for the plain ``N.``/``N)`` style: 2+ strictly sequential
 markers starting at 1, every segment plausible, no weak boundary. A
@@ -26,6 +26,14 @@ reaches this path at all, because it is only ever ONE marker and 2+ are
 always required -- the previous version's "too risky" concern was really
 about a single-marker false positive, which the existing 2+ guard already
 rules out regardless of which marker style is used.
+
+The hyphen terminator (``A1-Name``, the same self-referential V1 shape
+confirmed in DOPAMS_ETL3_NAME_NORMALIZATION_V1V2_GAP_FIX_IMPLEMENTATION_REPORT.md
+and cleaned per-segment by etl3.enrichment.names) was added alongside the
+period/paren/colon terminators already supported here -- same marker
+regex, same boundary rules, same 2+-required guard. A single hyphenated
+self-reference ("A1-Gantala Konda" alone) still never splits, for the
+identical reason a single "." or ":" reference never does.
 """
 import re
 
@@ -54,16 +62,20 @@ _MARKER_RE = re.compile(
     r"(?P<boundary>^|[,;\n]\s*|\band\s+|(?<=\S)\s+)"
     r"\s*0*(?P<label>[1-9]\d?)\s*[.)]{1,2}\s*(?=\S)",
 )
-# Accused-code marker: "A1.", "A-1)", "A1:", "A-1.)" -- same boundary and
-# "weak boundary" rules as _MARKER_RE, same 2+-required guard applied by
+# Accused-code marker: "A1.", "A-1)", "A1:", "A-1.)", "A1-" -- same boundary
+# and "weak boundary" rules as _MARKER_RE, same 2+-required guard applied by
 # the caller, same strictly-sequential-from-1 and plausibility checks via
 # the shared _build_pack_result pipeline. A single reference to the
-# accused's own code ("A-1: Cheekati Srinivas") never qualifies: it is
-# always exactly one marker, and 2+ are always required before any of
-# this module's checks even run.
+# accused's own code ("A-1: Cheekati Srinivas", "A1-Gantala Konda") never
+# qualifies: it is always exactly one marker, and 2+ are always required
+# before any of this module's checks even run. The hyphen is only ever a
+# TERMINATOR here (immediately before the name); the OPTIONAL "-" already
+# allowed right after "A" (for "A-1" style codes) is a separate, earlier
+# position in the pattern, so "A-1-Name" and "A1-Name" both still resolve
+# to a single label ("1") with no double-counting.
 _A_CODE_MARKER_RE = re.compile(
     r"(?P<boundary>^|[,;\n]\s*|\band\s+|(?<=\S)\s+)"
-    r"\s*A-?0*(?P<label>[1-9]\d?)\s*[.):]{1,2}\s*(?=\S)",
+    r"\s*A-?0*(?P<label>[1-9]\d?)\s*[.):-]{1,2}\s*(?=\S)",
     re.IGNORECASE,
 )
 

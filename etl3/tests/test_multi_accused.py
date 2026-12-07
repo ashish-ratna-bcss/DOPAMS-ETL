@@ -6,6 +6,7 @@ applied and is reviewed, not exercised, here.
 
 Run directly: python etl3/tests/test_multi_accused.py
 """
+import re
 import sys
 from pathlib import Path
 
@@ -163,6 +164,128 @@ def test_a_code_markers_split_at_high_confidence_when_unambiguous():
     assert three_way["confidence"] == "high"
     assert len(three_way["segments"]) == 3
     assert three_way["segments"][2]["raw_text"] == "Mohan Rao"
+
+
+def test_a_code_hyphen_marker_two_segments():
+    """Task Test 4 -- hyphen terminator alone, two segments."""
+    r = detect_multi_accused("A1-Gantala Konda, A2-Banavath Bichya")
+    assert r["confidence"] == "high"
+    assert r["method"] == "a_code_pack_v1"
+    assert [s["raw_text"] for s in r["segments"]] == ["Gantala Konda", "Banavath Bichya"]
+    assert [s["label_number"] for s in r["segments"]] == [1, 2]
+
+
+def test_a_code_period_marker_two_segments():
+    """Task Test 1 -- period format (pre-existing behaviour, reconfirmed)."""
+    r = detect_multi_accused("A1. Gantala Konda, A2. Banavath Bichya")
+    assert r["confidence"] == "high"
+    assert [s["raw_text"] for s in r["segments"]] == ["Gantala Konda", "Banavath Bichya"]
+
+
+def test_a_code_paren_marker_two_segments():
+    """Task Test 2 -- closing-parenthesis format (pre-existing, reconfirmed)."""
+    r = detect_multi_accused("A1) Gantala Konda, A2) Banavath Bichya")
+    assert r["confidence"] == "high"
+    assert [s["raw_text"] for s in r["segments"]] == ["Gantala Konda", "Banavath Bichya"]
+
+
+def test_a_code_colon_marker_two_segments():
+    """Task Test 3 -- colon format (pre-existing, reconfirmed)."""
+    r = detect_multi_accused("A1: Gantala Konda, A2: Banavath Bichya")
+    assert r["confidence"] == "high"
+    assert [s["raw_text"] for s in r["segments"]] == ["Gantala Konda", "Banavath Bichya"]
+
+
+def test_a_code_mixed_marker_formats_in_one_string():
+    """Task Test 5 / acceptance criterion -- all four terminator styles
+    (period, paren, colon, hyphen) mixed in a single raw string must each
+    be recognized and split into exactly the four plain person names, with
+    no accused-code/label text leaking into any extracted name."""
+    r = detect_multi_accused(
+        "A1. Gantala Konda, A2) Banavath Bichya, A3: Banavath Pandu, A4-Banavath Pandu",
+    )
+    assert r["confidence"] == "high"
+    assert r["method"] == "a_code_pack_v1"
+    assert [s["raw_text"] for s in r["segments"]] == [
+        "Gantala Konda", "Banavath Bichya", "Banavath Pandu", "Banavath Pandu",
+    ]
+    assert [s["label_number"] for s in r["segments"]] == [1, 2, 3, 4]
+    for segment in r["segments"]:
+        text = segment["raw_text"]
+        assert not re.search(r"\bA\d", text, re.IGNORECASE)
+        assert "Accused" not in text
+        assert re.match(r"^[A-Za-z][A-Za-z.\s]*$", text)
+
+
+def test_legitimate_hyphenated_name_not_mistaken_for_a_code_marker():
+    """Task Test 6 -- a hyphen that is part of an ordinary person's name
+    (not preceded by "A<digit>") must never be read as an accused-code
+    separator. The marker pattern requires a literal "A" immediately
+    followed by digits, so an unrelated hyphenated name never matches."""
+    assert detect_multi_accused("Mohammed-Ali Khan")["confidence"] == "none"
+    assert detect_multi_accused("Siva-Rama Krishna, Veera-Bhadra Rao")["confidence"] == "none"
+    # Two real people joined by a bare comma, neither name A-code-shaped --
+    # falls through to the (never-auto-split) unnumbered-candidate path.
+    r = detect_multi_accused("Siva-Rama Krishna, Veera-Bhadra Rao")
+    assert r["segments"] == []
+
+
+def test_single_hyphen_a_code_self_reference_still_not_split():
+    """Task Test 7 -- a single accused whose own name happens to carry its
+    own hyphenated code reference must not trigger a split (same 2+-marker
+    guard already proven for the period/paren/colon styles)."""
+    assert detect_multi_accused("A1-Gantala Konda")["confidence"] == "none"
+    assert detect_multi_accused("A1-Gantala Konda")["segments"] == []
+
+
+def test_a_code_hyphen_malformed_pack_follows_existing_review_behaviour():
+    """Task Test 8 -- malformed/ambiguous hyphen-style packs are downgraded
+    exactly like their period/paren/colon equivalents already are: never
+    silently discarded, never auto-split, routed to the existing "low"
+    confidence + candidate_segments review path."""
+    # Non-sequential numbers (1, 3) -- same guard as the plain N. style.
+    r = detect_multi_accused("A1-Gantala Konda, A3-Banavath Pandu")
+    assert r["confidence"] == "low"
+    assert r["segments"] == []
+    assert "non_sequential_marker_numbers" in r["warnings"]
+
+    # Missing leading marker (starts at A2, not A1) -- same guard.
+    r2 = detect_multi_accused("Gantala Konda, A2-Banavath Bichya, A3-Banavath Pandu")
+    assert r2["confidence"] == "low"
+    assert "missing_leading_marker" in r2["warnings"]
+    assert r2["candidate_segments"] == ["Banavath Bichya", "Banavath Pandu"]
+
+
+def test_a_code_existing_formats_unaffected_by_hyphen_extension():
+    """Task Test 9 -- every previously-supported marker format (plain N.,
+    N), A-code period/paren/colon, mixed N.+N) sequencing) still behaves
+    exactly as before the hyphen extension."""
+    assert detect_multi_accused("1) Abhishek Kumar, 2) Golla Srinivasulu")["confidence"] == "high"
+    assert detect_multi_accused("A1) Ravi Kumar, A2) Suresh")["confidence"] == "high"
+    assert detect_multi_accused("A-1: Person A, A-2: Person B")["confidence"] == "high"
+    assert detect_multi_accused("A-1: Cheekati Srinivas")["confidence"] == "none"
+    assert detect_multi_accused("A-1")["confidence"] == "none"
+
+
+def test_a_code_hyphen_sequence_separate_from_extracted_name():
+    """Task Test 10 -- the sequence number lives only in label_number /
+    segment_index (and, one layer up, split_segment_index on the built
+    accused row); the extracted/display name never carries it."""
+    r = detect_multi_accused("A1-Gantala Konda, A2-Banavath Bichya, A3-Banavath Pandu")
+    assert r["confidence"] == "high"
+    for segment in r["segments"]:
+        assert isinstance(segment["label_number"], int)
+        assert str(segment["label_number"]) not in segment["raw_text"]
+        assert "A" + str(segment["label_number"]) not in segment["raw_text"]
+
+    person_rows, accused_rows, _, parsed = build_split_rows(
+        _parent(), "A1-Gantala Konda, A2-Banavath Bichya, A3-Banavath Pandu",
+    )
+    assert parsed["confidence"] == "high"
+    assert [p["full_name"] for p in person_rows] == [
+        "Gantala Konda", "Banavath Bichya", "Banavath Pandu",
+    ]
+    assert [a["split_segment_index"] for a in accused_rows] == [1, 2, 3]
 
 
 def test_a_code_missing_leading_marker_downgrades_to_low_not_lost():
@@ -514,6 +637,16 @@ def main():
     check("phone/house-number digits not mistaken", test_phone_and_house_number_digits_not_mistaken_for_markers)
     check("empty and none input", test_empty_and_none_input)
     check("A-code markers split at high confidence", test_a_code_markers_split_at_high_confidence_when_unambiguous)
+    check("A-code hyphen marker two segments", test_a_code_hyphen_marker_two_segments)
+    check("A-code period marker two segments", test_a_code_period_marker_two_segments)
+    check("A-code paren marker two segments", test_a_code_paren_marker_two_segments)
+    check("A-code colon marker two segments", test_a_code_colon_marker_two_segments)
+    check("A-code mixed marker formats in one string", test_a_code_mixed_marker_formats_in_one_string)
+    check("legitimate hyphenated name not mistaken for A-code marker", test_legitimate_hyphenated_name_not_mistaken_for_a_code_marker)
+    check("single hyphen A-code self-reference still not split", test_single_hyphen_a_code_self_reference_still_not_split)
+    check("A-code hyphen malformed pack follows existing review behaviour", test_a_code_hyphen_malformed_pack_follows_existing_review_behaviour)
+    check("A-code existing formats unaffected by hyphen extension", test_a_code_existing_formats_unaffected_by_hyphen_extension)
+    check("A-code hyphen sequence separate from extracted name", test_a_code_hyphen_sequence_separate_from_extracted_name)
     check("A-code missing leading marker downgrades to low", test_a_code_missing_leading_marker_downgrades_to_low_not_lost)
     check("'N).' punctuation variant now detected", test_n_dot_paren_punctuation_variant_now_detected)
     check("space-separated numbered list flagged low", test_space_separated_numbered_list_flagged_low_not_lost)
