@@ -22,6 +22,20 @@ if str(PARENT_DIR) not in sys.path:
 
 from config import DB_CONFIG
 from etl_files_media_server.object_store import get_object_store
+# Single source of truth for (source_type, source_field) -> MinIO subdir.
+# FIX: this module used to keep its own hand-maintained _SUBDIR_MAPPING,
+# which fell out of sync with main.py's map_destination_subdir() -- it was
+# missing mo_seizures/MO_MEDIA, chargesheets/uploadChargeSheet,
+# case_property/MEDIA, and crime/MEDIA entirely. Any row in those
+# categories with is_downloaded=TRUE was treated as "missing" (sub_dir
+# lookup returns None) on every sync() run and silently flipped back to
+# FALSE, even though the file was genuinely uploaded. Verified live on
+# 2026-12-08: 7,914 such rows (708 mo_seizures + 7,205 chargesheets + 1
+# case_property) were sitting at is_downloaded=TRUE, one sync() run away
+# from being incorrectly marked failed. Importing the real mapping instead
+# of re-deriving it here means a new source_type added to main.py can never
+# silently desync this script again.
+from etl_files_media_server.main import map_destination_subdir
 
 # Logging setup
 logger = logging.getLogger("sync-files-state")
@@ -36,16 +50,6 @@ if not logger.handlers:
 FILES_TABLE = os.getenv("FILES_TABLE", "files")
 WORKER_COUNT = int(os.getenv("SYNC_WORKER_COUNT", "32"))
 
-_SUBDIR_MAPPING = {
-    ("crime", "FIR_COPY"): "crimes",
-    ("person", "IDENTITY_DETAILS"): "person/identitydetails",
-    ("person", "MEDIA"): "person/media",
-    ("property", "MEDIA"): "property",
-    ("interrogation", "MEDIA"): "interrogations/media",
-    ("interrogation", "INTERROGATION_REPORT"): "interrogations/interrogationreport",
-    ("interrogation", "DOPAMS_DATA"): "interrogations/dopamsdata",
-}
-
 
 def is_file_missing(file_id, source_type, source_field):
     """Checks whether this file_id's object exists in MinIO.
@@ -57,7 +61,7 @@ def is_file_missing(file_id, source_type, source_field):
     truncate and misreport files as missing once any one subdir passed
     1000 objects.
     """
-    sub_dir = _SUBDIR_MAPPING.get((source_type, source_field))
+    sub_dir = map_destination_subdir(source_type, source_field)
     if not sub_dir:
         return True  # Missing
 

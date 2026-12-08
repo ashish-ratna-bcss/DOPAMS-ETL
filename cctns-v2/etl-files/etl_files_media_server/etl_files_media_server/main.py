@@ -73,6 +73,7 @@ from config import DB_CONFIG, API_CONFIG, LOG_CONFIG
 # Absolute (not relative) import so this still works when main.py is run as
 # a direct script, not only via `python -m etl_files_media_server.main`.
 from etl_files_media_server.object_store import IterStream, assert_v2_key, get_object_store
+from etl_files_media_server.error_classification import classify_status_code
 
 
 # -----------------------------------------------------------------------------
@@ -547,6 +548,25 @@ class FilesMediaServerETL:
         """Build the files API URL for a given file_id."""
         return f"{FILES_BASE_URL}/{file_id}"
 
+    @staticmethod
+    def _exponential_backoff_seconds(attempt: int, retry_after_header: Optional[str] = None) -> float:
+        """
+        Exponential backoff with jitter, shared by every transient-failure
+        path (HTTP 429/5xx, unknown status, timeout, connection error) so
+        backoff behavior is consistent regardless of *why* the attempt
+        failed. Honors Retry-After when the source API sends one.
+        Base: 2^attempt * SECONDS_PER_REQUEST, jitter +/- 25%.
+        """
+        if retry_after_header:
+            try:
+                base_sleep = float(retry_after_header)
+            except ValueError:
+                base_sleep = (2 ** attempt) * SECONDS_PER_REQUEST
+        else:
+            base_sleep = (2 ** attempt) * SECONDS_PER_REQUEST
+        jitter = random.uniform(-0.25, 0.25) * base_sleep
+        return max(SECONDS_PER_REQUEST, base_sleep + jitter)
+
     def _find_existing_object(self, file_id: str, source_type: str, source_field: str) -> Optional[Tuple[str, int]]:
         """
         Check whether this file_id is already uploaded to MinIO WITHOUT
@@ -589,6 +609,8 @@ class FilesMediaServerETL:
         url = self.build_file_url(file_id)
         headers = {"x-api-key": API_CONFIG["api_key"]}
         max_retries = int(API_CONFIG.get("max_retries", 3))
+        last_status_code: Optional[int] = None
+        last_error_detail: Optional[str] = None
 
         for attempt in range(1, max_retries + 1):
             start_time = time.time()
@@ -697,11 +719,27 @@ class FilesMediaServerETL:
                         self._respect_rate_limit(start_time)
                         return True
 
-                    if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                    # --- Non-200: classify once, so retry/backoff and the
+                    # final stored error always agree on what kind of
+                    # failure this was. ---
+                    category = classify_status_code(resp.status_code)
+                    try:
+                        error_body = resp.text[:200].replace("'", "''")
+                    except Exception:
+                        error_body = "Could not read response body"
+                    last_status_code = resp.status_code
+                    last_error_detail = f"HTTP {resp.status_code} - {error_body}"
+
+                    if category in ("TRANSIENT", "UNKNOWN"):
                         if resp.status_code == 429:
                             logger.warning(
                                 f"⚠️  HTTP 429 (Rate Limited) for file_id={file_id} "
                                 f"(attempt {attempt}/{max_retries}) - will retry"
+                            )
+                        elif category == "UNKNOWN":
+                            logger.warning(
+                                f"⚠️  Unrecognized HTTP {resp.status_code} for file_id={file_id} "
+                                f"(attempt {attempt}/{max_retries}) - treating as transient, will retry"
                             )
                         else:
                             logger.error(
@@ -710,43 +748,30 @@ class FilesMediaServerETL:
                             )
 
                         if attempt < max_retries:
-                            # Exponential backoff with jitter + honour Retry-After.
-                            # Base: 2^attempt * SECONDS_PER_REQUEST, jitter ±25 %.
                             retry_after_header = resp.headers.get("Retry-After")
                             if retry_after_header:
-                                try:
-                                    base_sleep = float(retry_after_header)
-                                    logger.info(f"⏳ Honouring Retry-After: {base_sleep:.1f}s")
-                                except ValueError:
-                                    base_sleep = (2 ** attempt) * SECONDS_PER_REQUEST
-                            else:
-                                base_sleep = (2 ** attempt) * SECONDS_PER_REQUEST
-                            jitter = random.uniform(-0.25, 0.25) * base_sleep
-                            sleep_for = max(SECONDS_PER_REQUEST, base_sleep + jitter)
+                                logger.info(f"⏳ Honouring Retry-After: {retry_after_header}s")
+                            sleep_for = self._exponential_backoff_seconds(attempt, retry_after_header)
                             logger.info(f"⏳ Backing off for {sleep_for:.1f}s (exp+jitter) before retrying file_id={file_id}")
                             self._respect_rate_limit(start_time, extra_sleep=sleep_for)
                             continue
+                        # Retries exhausted on a transient/unknown status --
+                        # fall through to the classified catch-all below
+                        # instead of returning here, so the stored error
+                        # still says TRANSIENT/UNKNOWN with the real detail
+                        # rather than a generic "Failed after N attempts".
 
                     else:
-                        try:
-                            error_body = resp.text[:200].replace("'", "''")
-                        except:
-                            error_body = "Could not read response body"
-                            
-                        if resp.status_code == 400:
-                            error_msg = f"PERMANENT: HTTP 400 Bad Request - {error_body}"
-                            logger.error(f"❌ File does not exist (HTTP 400) for file_id={file_id}: {error_body}")
-                        elif resp.status_code == 404:
-                            error_msg = f"PERMANENT: HTTP 404 Not Found - {error_body}"
-                            logger.error(f"❌ File not found (HTTP 404) for file_id={file_id}")
-                        elif resp.status_code == 401:
-                            error_msg = f"HTTP 401 Unauthorized - {error_body}"
-                            logger.error(f"❌ Authentication failed (HTTP 401) for file_id={file_id}")
-                        elif resp.status_code == 403:
-                            error_msg = f"HTTP 403 Forbidden - {error_body}"
-                            logger.error(f"❌ Access denied (HTTP 403) for file_id={file_id}")
+                        # PERMANENT or AUTH -- retrying this file_id in this
+                        # run cannot help; stop immediately.
+                        error_msg = f"{category}: {last_error_detail}"
+                        if category == "AUTH":
+                            logger.error(
+                                f"❌ Authentication/authorization error (HTTP {resp.status_code}) "
+                                f"for file_id={file_id} -- check API credentials; this is NOT "
+                                f"a verdict on the file itself"
+                            )
                         else:
-                            error_msg = f"HTTP {resp.status_code} - {error_body}"
                             logger.error(f"❌ {error_msg} for file_id={file_id}")
 
                         self._mark_as_downloaded(file_id, success=False, error_msg=error_msg)
@@ -755,24 +780,39 @@ class FilesMediaServerETL:
                         return False
 
             except requests.exceptions.Timeout:
+                last_error_detail = "Timeout"
                 logger.error(f"❌ Timeout while downloading file_id={file_id} (attempt {attempt}/{max_retries})")
                 if attempt < max_retries:
-                    sleep_for = SECONDS_PER_REQUEST * attempt
-                    logger.info(f"⏳ Backing off for {sleep_for:.1f}s before retrying file_id={file_id}")
+                    sleep_for = self._exponential_backoff_seconds(attempt)
+                    logger.info(f"⏳ Backing off for {sleep_for:.1f}s (exp+jitter) before retrying file_id={file_id}")
+                    self._respect_rate_limit(start_time, extra_sleep=sleep_for)
+                    continue
+            except requests.exceptions.RequestException as exc:
+                last_error_detail = f"{type(exc).__name__}: {exc}"
+                logger.error(f"❌ Connection error while downloading file_id={file_id} (attempt {attempt}/{max_retries}): {exc}")
+                if attempt < max_retries:
+                    sleep_for = self._exponential_backoff_seconds(attempt)
+                    logger.info(f"⏳ Backing off for {sleep_for:.1f}s (exp+jitter) before retrying file_id={file_id}")
                     self._respect_rate_limit(start_time, extra_sleep=sleep_for)
                     continue
             except Exception as exc:
-                logger.error(f"❌ Error while downloading file_id={file_id} (attempt {attempt}/{max_retries}): {exc}")
+                last_error_detail = f"{type(exc).__name__}: {exc}"
+                logger.error(f"❌ Unexpected error while downloading file_id={file_id} (attempt {attempt}/{max_retries}): {exc}")
                 if attempt < max_retries:
-                    sleep_for = SECONDS_PER_REQUEST * attempt
-                    logger.info(f"⏳ Backing off for {sleep_for:.1f}s before retrying file_id={file_id}")
+                    sleep_for = self._exponential_backoff_seconds(attempt)
+                    logger.info(f"⏳ Backing off for {sleep_for:.1f}s (exp+jitter) before retrying file_id={file_id}")
                     self._respect_rate_limit(start_time, extra_sleep=sleep_for)
                     continue
 
             self._respect_rate_limit(start_time)
             break
 
-        error_msg = f"Failed after {max_retries} attempts"
+        # Retries exhausted: every path that reaches here (transient/unknown
+        # HTTP status, timeout, or connection/unexpected error) carries a
+        # real classification and the last-seen detail, instead of the
+        # previous generic, unclassified "Failed after N attempts".
+        category = classify_status_code(last_status_code) if last_status_code is not None else "TRANSIENT"
+        error_msg = f"{category}: Failed after {max_retries} attempts - last error: {last_error_detail or 'unknown'}"
         self._mark_as_downloaded(file_id, success=False, error_msg=error_msg)
         self.stats["failed"] += 1
         return False
