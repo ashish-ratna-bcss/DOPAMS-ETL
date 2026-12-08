@@ -3,13 +3,16 @@
 Order:
   1. (optional) V1 ETL
   2. (optional) V2 ETL
-  3. Source readiness gate (required unless --force)
-  4. ETL-3 incremental consolidation (phase5)
-  5. Enrichment (deterministic + AI per settings)
-  6. Concise run summary
+  3. V2 files media server download (at most once per UTC calendar day)
+  4. Source readiness gate (required unless --force)
+  5. ETL-3 incremental consolidation (phase5)
+  6. Enrichment (deterministic + AI per settings)
+  7. Concise run summary
 
 Does NOT enable Airflow/cron. Does NOT touch /home/eagle/dopams-cctns.
-Overlapping runs are refused via the existing consolidation advisory lock.
+Overlapping runs are refused via the existing consolidation advisory lock
+(ETL-3 proper) and via the cron-level flock on this whole script (files
+download -- see run_files_download()).
 
 Usage (repo root):
     python etl3/run_daily_pipeline.py --check
@@ -25,6 +28,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -39,10 +43,56 @@ from etl3.sync.run_lock import ConcurrentRunError
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# Marker for run_files_download()'s once-per-day gate. Dotfile convention
+# matches etl3/.backfill_name_enrichment_checkpoint*.json (see .gitignore) --
+# deliberately a flat file, not a DB table, since this is a cheap "did I
+# already do this today" check, not state anything else needs to query.
+FILES_DOWNLOAD_MARKER = ROOT / "etl3" / ".files_download_last_run_date"
 
-def _run(cmd: list[str]) -> int:
+
+def _run(cmd: list[str], cwd: Optional[Path] = None) -> int:
     print(f"$ {' '.join(cmd)}", flush=True)
-    return subprocess.run(cmd, cwd=str(ROOT)).returncode
+    return subprocess.run(cmd, cwd=str(cwd or ROOT)).returncode
+
+
+def run_files_download() -> int:
+    """Run the V2 files media server downloader, at most once per UTC
+    calendar day.
+
+    This cron entry (etl3/run_daily_pipeline.py --etl3-only) fires every 15
+    minutes, so this is called on every tick but only actually starts the
+    downloader on the first tick after the marker's date goes stale; every
+    other tick is a cheap file read and an immediate no-op. Folded in here
+    (instead of a separate standalone cron entry) so this whole pipeline's
+    daily cron-level flock (/tmp/etl3_daily_pipeline.lock) is the only lock
+    that matters -- a second, independent lock for a standalone entry could
+    let the two overlap and race writes to file_media_bookkeeping.
+
+    Failure here does not abort the rest of this script: a files-API hiccup
+    should not block ETL-3's own incremental/enrichment pass. The marker is
+    only updated on success, so a failed day is retried on the next tick
+    rather than waiting until tomorrow.
+    """
+    today = datetime.now(timezone.utc).date().isoformat()
+    try:
+        already_ran = FILES_DOWNLOAD_MARKER.exists() and FILES_DOWNLOAD_MARKER.read_text(encoding="utf-8").strip() == today
+    except OSError:
+        already_ran = False
+    if already_ran:
+        return 0
+
+    print(f"[files-download] not yet run today ({today}) -- starting etl_files_media_server.main", flush=True)
+    files_dir = ROOT / "cctns-v2" / "etl-files" / "etl_files_media_server"
+    venv_python = ROOT / "cctns-v2" / "venv" / "bin" / "python3"
+    python_exe = str(venv_python) if venv_python.exists() else sys.executable
+    rc = _run([python_exe, "-m", "etl_files_media_server.main"], cwd=files_dir)
+
+    if rc == 0:
+        FILES_DOWNLOAD_MARKER.write_text(today, encoding="utf-8")
+        print(f"[files-download] done for {today}", flush=True)
+    else:
+        print(f"[files-download] failed rc={rc}; not marked done -- will retry on the next tick", flush=True)
+    return rc
 
 
 def check_sources(force: bool = False) -> dict:
@@ -219,6 +269,14 @@ def main():
         print(json.dumps({"ready": result["ready"], "action": result["action"], "reason": result["reason"]}, indent=2))
         raise SystemExit(0 if result["ready"] else 1)
 
+    if not args.with_sources and not args.etl3_only and not args.force:
+        parser.print_help()
+        print("\nChoose --check, --etl3-only, or --with-sources.")
+        raise SystemExit(2)
+
+    # Independent of V1/V2/ETL-3 source readiness; self-gated to once/day.
+    run_files_download()
+
     if args.with_sources:
         rc = _run([sys.executable, "-u", "etl3/run_v1_etl.py", "--run-cycle"])
         if rc != 0:
@@ -226,11 +284,6 @@ def main():
         rc = _run([sys.executable, "-u", "etl3/run_v2_etl.py", "--run"])
         if rc != 0:
             raise SystemExit(f"V2 ETL failed rc={rc}; refusing ETL-3")
-
-    if not args.with_sources and not args.etl3_only and not args.force:
-        parser.print_help()
-        print("\nChoose --check, --etl3-only, or --with-sources.")
-        raise SystemExit(2)
 
     gate = check_sources(force=args.force)
     if not gate["ready"]:

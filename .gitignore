@@ -61,3 +61,7 @@ cache/
 # regenerated on every run, environment-specific, never shared/committed.
 cctns-v2/etl-files/backfill_v2_progress.json
 cctns-v2/etl-files/backfill_v2_reconciliation.json
+
+# Once-per-day marker for run_files_download() in etl3/run_daily_pipeline.py --
+# just today's date, environment-specific, never shared/committed.
+etl3/.files_download_last_run_date
