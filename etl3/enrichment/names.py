@@ -486,6 +486,45 @@ def clean_surname(surname):
     return surname
 
 
+def strip_duplicate_surname_occurrence(cleaned_full, surname):
+    """Drop a later repeat of `surname` from `cleaned_full`, keeping only
+    its first occurrence.
+
+    Confirmed source-data cause (Aadanki Venkata Suresh Babu case, S.No.
+    640424cbb3e906322fd7ab33): CCTNS V2's own /person-details API builds
+    full_name as `name + " " + surname`. Since `name` already starts with
+    the surname (the Surname-GivenName convention these records use),
+    full_name ends up with the surname twice -- "Aadanki Venkata Suresh
+    Babu Aadanki". Backed by the surname field itself, never a guess at
+    what merely looks repeated: the span removed must match `surname`
+    token-for-token (case-insensitive), and only fires when that exact
+    span occurs two or more times. A name containing the surname text
+    only once (the overwhelmingly common, correct case) is never touched,
+    and the first occurrence -- wherever it falls -- is always kept.
+    """
+    if not cleaned_full or not surname:
+        return cleaned_full
+    sur_tokens = [t.lower() for t in surname.split()]
+    k = len(sur_tokens)
+    if k == 0:
+        return cleaned_full
+    name_tokens = cleaned_full.split()
+    n = len(name_tokens)
+    if n <= k:
+        return cleaned_full
+    occurrences = [
+        i for i in range(n - k + 1)
+        if [t.lower() for t in name_tokens[i:i + k]] == sur_tokens
+    ]
+    if len(occurrences) < 2:
+        return cleaned_full
+    drop = set()
+    for start in occurrences[1:]:
+        drop.update(range(start, start + k))
+    kept = [t for idx, t in enumerate(name_tokens) if idx not in drop]
+    return " ".join(kept) if kept else cleaned_full
+
+
 def _text(value):
     if value is None:
         return None
@@ -604,6 +643,9 @@ def clean_person_names(full_name, given_name=None, surname=None, alias=None,
         # None. Whatever WAS recognized (an alias, a relationship, a role,
         # a nationality) is already preserved in its own field; none of
         # it is a person's name, so none of it is promoted into one.
+
+    if cleaned_full and sur:
+        cleaned_full = strip_duplicate_surname_occurrence(cleaned_full, clean_surname(sur))
 
     unidentified_reason = None
     if cleaned_full:

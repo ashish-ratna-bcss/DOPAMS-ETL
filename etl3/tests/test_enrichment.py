@@ -1210,6 +1210,57 @@ def test_review_flags_are_non_destructive_signals_only():
     assert ordinary["review_flags"] == []
 
 
+def test_surname_duplicate_occurrence_stripped_when_source_confirms_it():
+    """Confirmed source-data artifact (Aadanki Venkata Suresh Babu,
+    person_id 640424cbb3e906322fd7ab33): CCTNS V2's own full_name is built
+    as `name + " " + surname`, and when `name` already starts with the
+    surname (the Surname-GivenName convention these records use),
+    full_name ends up with the surname twice. Once the surname field
+    itself names the exact duplicated span, dropping the later occurrence
+    is evidence-backed, not a guess -- unlike the trailing-token case
+    above, which has no surname field to confirm it."""
+    real_record = clean_person_names(
+        "AADANKI VENKATA SURESH BABU AADANKI", surname="AADANKI ",
+    )
+    assert real_record["cleaned_full_name"] == "AADANKI VENKATA SURESH BABU"
+    assert real_record["raw_full_name"] == "AADANKI VENKATA SURESH BABU AADANKI"
+    assert "duplicate_token" not in real_record["review_flags"]
+    assert real_record["surname"] == "AADANKI"
+
+    # multi-word surname duplicated as a contiguous span
+    multi_word = clean_person_names(
+        "AZIZ BIN ABDULLAH AZIZ BIN", surname="AZIZ BIN",
+    )
+    assert multi_word["cleaned_full_name"] == "AZIZ BIN ABDULLAH"
+
+    # consecutive duplicate at the tail (surname is the last word, repeated)
+    consecutive = clean_person_names("Sunil Singh Singh", surname="Singh")
+    assert consecutive["cleaned_full_name"] == "Sunil Singh"
+
+    # the surname appearing only ONCE is the normal, correct case -- never touched
+    single_occurrence = clean_person_names(
+        "Aadanki Venkata Suresh Babu", surname="Aadanki",
+    )
+    assert single_occurrence["cleaned_full_name"] == "Aadanki Venkata Suresh Babu"
+
+    # no surname on record at all -- existing trailing-duplicate behaviour
+    # (flag only, name never rewritten) is completely unchanged
+    no_surname = clean_person_names("A. Lokesh Lokesh")
+    assert no_surname["cleaned_full_name"] == "A. Lokesh Lokesh"
+    assert "duplicate_token" in no_surname["review_flags"]
+
+    # surname given but it never actually occurs in the name -- untouched
+    no_match = clean_person_names("Ravi Kumar", surname="Reddy")
+    assert no_match["cleaned_full_name"] == "Ravi Kumar"
+
+    # same duplicate shape, but built from the given_name/surname fallback
+    # path (full_name empty) rather than directly from full_name
+    fallback_path = clean_person_names(
+        None, given_name="AADANKI VENKATA SURESH BABU", surname="AADANKI",
+    )
+    assert fallback_path["cleaned_full_name"] == "AADANKI VENKATA SURESH BABU"
+
+
 def test_accused_code_hyphen_name_variant_stripped():
     """Confirmed gap (V1/V2 edge-case audit, 7 real V1 records): the
     existing A-code strip only recognized ")"/"."/":"/whitespace as the
@@ -1559,6 +1610,7 @@ def main():
     check("spelled-out age and occupation label stripped", test_spelled_out_age_and_occupation_label_stripped)
     check("mojibake normalized", test_mojibake_normalized)
     check("review flags are non-destructive", test_review_flags_are_non_destructive_signals_only)
+    check("surname duplicate occurrence stripped when source confirms it", test_surname_duplicate_occurrence_stripped_when_source_confirms_it)
     check("regular ETL: person_row uses latest name cleaning end to end", test_regular_etl_person_row_uses_latest_name_cleaning_end_to_end)
     check("regular ETL: re-enriches on name change", test_regular_etl_reenriches_on_name_change)
     check("regular ETL: stable hash for unchanged input", test_regular_etl_stable_hash_for_unchanged_input)
