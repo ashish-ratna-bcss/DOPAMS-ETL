@@ -293,7 +293,22 @@ def run_backfill(
             summary["per_fir_status"] = stats.get("status")
             print("[ai-backfill] per-fir:", json.dumps(stats, default=str), flush=True)
 
-        summary["final_status"] = print_status(conn)
+        # Use a fresh connection for the final status read rather than the
+        # one the run just used: if that connection dropped mid-run (seen in
+        # production as a one-sided "SSL connection has been closed
+        # unexpectedly" where the socket doesn't error cleanly), reusing it
+        # here previously hung for 20+ minutes on a dead recv() instead of
+        # failing fast. A new connection either succeeds quickly or fails
+        # within its own connect_timeout.
+        try:
+            status_conn = connections.get_unified_connection(readonly=True)
+            try:
+                summary["final_status"] = print_status(status_conn)
+            finally:
+                status_conn.close()
+        except Exception as exc:
+            print(f"[ai-backfill] final status check skipped (connection unhealthy): {exc}", flush=True)
+            summary["final_status"] = None
         summary["stopped"] = _STOP
         final = summary.get("final_status") or {}
         drug_pending = final.get("drug_pending")
