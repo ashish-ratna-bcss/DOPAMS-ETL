@@ -33,8 +33,11 @@ FIX LOG:
 - BUG FIX: download_attempts was being incremented TWICE on a successful download:
     once at the top of download_single_file() and again inside _mark_as_downloaded(success=True).
     Fixed by removing the increment from _mark_as_downloaded entirely.
-    download_attempts is now only incremented once, at the start of each attempt, accurately
-    reflecting the real number of attempts made.
+- BUG FIX: download_attempts/last_attempted_at are incremented ONCE per call to
+    download_single_file() (one per cron-run encounter of a file_id), not once per
+    inner HTTP retry. Incrementing per inner retry let a single run (FILES_MAX_RETRIES=5)
+    burn through most of MAX_TOTAL_ATTEMPTS by itself, collapsing "10 weekly-spaced
+    attempts" into ~2 actual cron runs.
 """
 
 from __future__ import annotations
@@ -93,7 +96,16 @@ FILES_API_MAX_RPM = get_int_env("FILES_API_MAX_RPM", 5)
 SECONDS_PER_REQUEST = 60.0 / max(1, FILES_API_MAX_RPM)
 
 # Hard cap to avoid retrying permanently bad file_ids forever across runs.
-MAX_TOTAL_ATTEMPTS = get_int_env("FILES_MAX_TOTAL_ATTEMPTS", 5)
+MAX_TOTAL_ATTEMPTS = get_int_env("FILES_MAX_TOTAL_ATTEMPTS", 10)
+
+# A file that failed is not retried again until this many days have passed,
+# even though the downloader itself now runs daily via cron -- otherwise a
+# transient/AUTH failure would get hammered once a day instead of being
+# given real time to resolve itself (a credential fix, a source outage
+# clearing up). Combined with MAX_TOTAL_ATTEMPTS=10, a file gets roughly
+# 10 weekly-spaced chances before fetch_files_rows() stops surfacing it at
+# all; stuck_files_report.py is what finds it after that.
+RETRY_COOLDOWN_DAYS = get_int_env("FILES_RETRY_COOLDOWN_DAYS", 7)
 
 # By default, do not requeue terminal failures (PERMANENT:*).
 RETRY_PERMANENT_ERRORS = get_bool_env("FILES_RETRY_PERMANENT_ERRORS", False)
@@ -352,7 +364,7 @@ class FilesMediaServerETL:
                 SELECT column_name
                 FROM information_schema.columns
                 WHERE table_name = %s
-                  AND column_name IN ('downloaded_at', 'is_downloaded', 'download_error', 'download_attempts', 'created_at')
+                  AND column_name IN ('downloaded_at', 'is_downloaded', 'download_error', 'download_attempts', 'created_at', 'last_attempted_at')
             """
             self.db_cursor.execute(check_sql, (FILES_TABLE,))
             existing_columns = {row[0] for row in self.db_cursor.fetchall()}
@@ -362,7 +374,8 @@ class FilesMediaServerETL:
                 'is_downloaded': 'BOOLEAN DEFAULT FALSE',
                 'download_error': 'TEXT',
                 'download_attempts': 'INTEGER DEFAULT 0',
-                'created_at': 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP'
+                'created_at': 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+                'last_attempted_at': 'TIMESTAMP',
             }
 
             missing_columns = set(required_columns.keys()) - existing_columns
@@ -388,6 +401,7 @@ class FilesMediaServerETL:
                 f"CREATE INDEX IF NOT EXISTS idx_files_downloaded_at ON {FILES_TABLE}(downloaded_at) WHERE downloaded_at IS NOT NULL",
                 f"CREATE INDEX IF NOT EXISTS idx_files_created_at ON {FILES_TABLE}(created_at)",
                 f"CREATE INDEX IF NOT EXISTS idx_files_source_type_created ON {FILES_TABLE}(source_type, created_at)",
+                f"CREATE INDEX IF NOT EXISTS idx_files_last_attempted_at ON {FILES_TABLE}(last_attempted_at) WHERE last_attempted_at IS NOT NULL",
             ]
 
             for index_sql in index_sqls:
@@ -442,6 +456,14 @@ class FilesMediaServerETL:
             conditions.append("(is_downloaded IS FALSE OR downloaded_at IS NULL)")
             conditions.append("(download_attempts IS NULL OR download_attempts < %s)")
             query_params.append(MAX_TOTAL_ATTEMPTS)
+            # Weekly retry cooldown: a file that was attempted (succeeded or
+            # not -- this only matters for the not-downloaded rows this query
+            # already selects) is not retried again until RETRY_COOLDOWN_DAYS
+            # have passed. NULL means "never attempted", which must stay
+            # eligible immediately -- this is what lets brand-new rows
+            # download the same day they appear despite the cooldown.
+            conditions.append("(last_attempted_at IS NULL OR last_attempted_at <= NOW() - INTERVAL '1 day' * %s)")
+            query_params.append(RETRY_COOLDOWN_DAYS)
             if not RETRY_PERMANENT_ERRORS:
                 conditions.append("(download_error IS NULL OR download_error NOT LIKE 'PERMANENT:%%')")
 
@@ -504,6 +526,7 @@ class FilesMediaServerETL:
                 logger.info(f"      - Never attempted: {never_attempted}")
                 logger.info(f"      - Previously failed (will retry): {previously_failed}")
                 logger.info(f"      - Max total attempts allowed per file_id: {MAX_TOTAL_ATTEMPTS}")
+                logger.info(f"      - Retry cooldown between attempts: {RETRY_COOLDOWN_DAYS} day(s)")
                 logger.info(f"      - Date range: {newest} (newest) → {oldest} (oldest)")
 
         by_source_type = {}
@@ -591,8 +614,17 @@ class FilesMediaServerETL:
         Download a single file by its metadata.
 
         MinIO-first existence check (no source-API HEAD request) → one GET
-        per new file. download_attempts is incremented once per real
-        attempt loop iteration.
+        per new file. download_attempts/last_attempted_at are incremented
+        ONCE per call to this method (i.e. once per cron-run encounter of
+        this file_id) -- NOT once per inner HTTP retry below. The inner
+        `for attempt in range(1, max_retries+1)` loop handles a transient
+        blip within a single run (its own short exponential backoff, done
+        in minutes); MAX_TOTAL_ATTEMPTS/RETRY_COOLDOWN_DAYS gate a different,
+        longer-horizon concern -- how many separate days/weeks we keep
+        coming back to a file that keeps failing. Incrementing inside the
+        inner loop would let one run burn through most of the "10 max
+        attempts" budget by itself (5 inner retries/run * 2 runs = 10),
+        collapsing "10 weekly attempts" into roughly 2.
         """
         # --- Fast path: already in MinIO (zero source-API cost) ---
         existing = self._find_existing_object(file_id, source_type, source_field)
@@ -612,25 +644,24 @@ class FilesMediaServerETL:
         last_status_code: Optional[int] = None
         last_error_detail: Optional[str] = None
 
+        # FIX: incremented ONCE per outer call, not once per inner attempt
+        # (see the docstring above) -- _mark_as_downloaded() still never
+        # touches this column, so there is exactly one write site.
+        try:
+            increment_sql = f"""
+                UPDATE {FILES_TABLE}
+                SET download_attempts = COALESCE(download_attempts, 0) + 1,
+                    last_attempted_at = CURRENT_TIMESTAMP
+                WHERE file_id = %s
+            """
+            self.db_cursor.execute(increment_sql, (file_id,))
+            self.db_conn.commit()
+        except Exception as exc:
+            logger.warning(f"⚠️  Failed to increment download_attempts for file_id={file_id}: {exc}")
+            self.db_conn.rollback()
+
         for attempt in range(1, max_retries + 1):
             start_time = time.time()
-
-            # ----------------------------------------------------------------
-            # FIX: Increment download_attempts ONCE per attempt here.
-            # _mark_as_downloaded() no longer increments it, preventing the
-            # double-count that occurred on every successful download.
-            # ----------------------------------------------------------------
-            try:
-                increment_sql = f"""
-                    UPDATE {FILES_TABLE}
-                    SET download_attempts = COALESCE(download_attempts, 0) + 1
-                    WHERE file_id = %s
-                """
-                self.db_cursor.execute(increment_sql, (file_id,))
-                self.db_conn.commit()
-            except Exception as exc:
-                logger.warning(f"⚠️  Failed to increment download_attempts for file_id={file_id}: {exc}")
-                self.db_conn.rollback()
 
             try:
                 logger.info(

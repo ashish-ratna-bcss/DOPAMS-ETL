@@ -43,7 +43,9 @@ from config import DB_CONFIG  # noqa: E402
 from etl_files_media_server.error_classification import classify_stored_error  # noqa: E402
 
 FILES_TABLE = first_env("FILES_TABLE", default="files")
-MAX_TOTAL_ATTEMPTS = get_int_env("FILES_MAX_TOTAL_ATTEMPTS", 5)
+# Must match main.py's FILES_MAX_TOTAL_ATTEMPTS default -- a file isn't
+# "stuck" until the downloader itself has given up on retrying it.
+MAX_TOTAL_ATTEMPTS = get_int_env("FILES_MAX_TOTAL_ATTEMPTS", 10)
 
 
 def main() -> int:
