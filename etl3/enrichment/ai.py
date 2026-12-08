@@ -808,13 +808,32 @@ def _num_predict_limit() -> int | None:
     return n if n > 0 else None
 
 
-def _ollama_chat(host, model, timeout, prompt: str, *, response_format=None) -> str:
+def _drug_num_predict_limit() -> int | None:
+    """Completion token cap for drug extraction only (ETL3_AI_DRUG_NUM_PREDICT).
+
+    Drug JSON is small and bounded (a handful of short fields per seized
+    substance), unlike multi-accused rosters, so a cap here is safe. It
+    guards against a degenerate repetition loop burning the full request
+    timeout on a small/garbled FIR with no legitimate reason to run long.
+    Default 4096 — far above any real multi-drug FIR. 0/negative disables it.
+    """
+    raw = (os.environ.get("ETL3_AI_DRUG_NUM_PREDICT") or "4096").strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        return 4096
+    return n if n > 0 else None
+
+
+def _ollama_chat(
+    host, model, timeout, prompt: str, *, response_format=None, num_predict_override=None,
+) -> str:
     global _THINK_FLAG_LOGGED, _LAST_LATENCY_SEC
     import time
 
     fmt = response_format if response_format is not None else "json"
     options = {"temperature": 0}
-    num_predict = _num_predict_limit()
+    num_predict = num_predict_override if num_predict_override is not None else _num_predict_limit()
     if num_predict is not None:
         options["num_predict"] = num_predict
     payload = {
@@ -960,6 +979,7 @@ class OllamaDrugClient:
         return _ollama_chat(
             self.host, self.model, self.timeout, prompt,
             response_format=DRUG_RESPONSE_SCHEMA,
+            num_predict_override=_drug_num_predict_limit(),
         )
 
 
