@@ -1293,6 +1293,83 @@ def test_accused_code_hyphen_name_variant_stripped():
     assert clean_person_names("A1-X")["cleaned_full_name"] == "A1-X"
 
 
+def test_accused_code_dot_comma_and_trailing_others_stripped():
+    """Confirmed gaps (Criminal Profiles UI audit, real V1 records): three
+    more accused-code separator shapes the existing patterns missed, plus
+    a trailing group-size suffix left dangling on an already-stripped
+    name.
+    - person_id 202403614007434003: "A-3," -- a comma terminator, where
+      only ")"/"."/":"/whitespace were recognized.
+    - person_id 202903114018767001: "A.1 " -- a "." separator between the
+      "A" and the number instead of "-", plus a trailing "3 others" (no
+      "and") left completely unstripped.
+    - person_id 203202714002534001: "A2- " -- the hyphen-separator variant
+      with a space before the name, which the no-space-only hyphen regex
+      did not cover.
+    """
+    assert clean_person_names(" A-3, Devasahayam Durga Prasad")["cleaned_full_name"] == "Devasahayam Durga Prasad"
+    assert clean_person_names("A.1 Shiva sonkar 3 others \xa0\xa0")["cleaned_full_name"] == "Shiva sonkar"
+    assert clean_person_names(" A2- Bommili Mahesh")["cleaned_full_name"] == "Bommili Mahesh"
+
+    # "and others" (pre-existing), "& others", ", others", and the
+    # "and"-less "N others" shorthand all strip cleanly.
+    assert clean_person_names("Ramesh Kumar and others")["cleaned_full_name"] == "Ramesh Kumar"
+    assert clean_person_names("Ramesh Kumar, Others")["cleaned_full_name"] == "Ramesh Kumar"
+    assert clean_person_names("Dheeraj & Others")["cleaned_full_name"] == "Dheeraj"
+    assert clean_person_names("Ismail Khan and 5 others")["cleaned_full_name"] == "Ismail Khan"
+
+    # "others"/"and" appearing as a WORD-INTERNAL substring, never preceded
+    # by real whitespace, must never be touched -- a genuine word that
+    # happens to end the same way ("Brothers"), and (confirmed real V1
+    # records found while widening this pattern, person_id search on
+    # "Kamiland"/"Singhand") a missing-space source typo that glues "and"
+    # onto the previous word. An earlier, looser version of this fix
+    # matched "and" as a bare substring with no word-boundary requirement
+    # and mangled these down to "Kamil" / "...Singh".
+    assert clean_person_names("Ravi Brothers")["cleaned_full_name"] == "Ravi Brothers"
+    assert clean_person_names("Kamiland Others")["cleaned_full_name"] == "Kamiland Others"
+    assert clean_person_names("Ashish Baliar Singhand others")["cleaned_full_name"] == "Ashish Baliar Singhand others"
+
+    # A count WORD instead of a digit ("and two others") is left completely
+    # untouched rather than partially stripped -- dropping only " others"
+    # would leave a dangling "and two" fragment, worse than not touching
+    # it at all (confirmed real V1 record: "Mahipal Pachala and two
+    # others").
+    assert clean_person_names("Mahipal Pachala and two others")["cleaned_full_name"] == "Mahipal Pachala and two others"
+
+    # A value that is NOTHING but the count suffix (no real name at all)
+    # collapses the whole "others" match to empty, so the existing
+    # too-short safety net in clean_full_name reverts it to the untouched
+    # original -- not the bare connector word "and"/"an" left behind as a
+    # fake identified name (confirmed real V1 record: "and 7 others").
+    assert clean_person_names("and 7 others")["cleaned_full_name"] == "and 7 others"
+    assert clean_person_names("and others")["cleaned_full_name"] == "and others"
+
+    # A genuine "A." initial (no digit follows) is still left alone.
+    assert clean_person_names("A. Ramesh")["cleaned_full_name"] == "A. Ramesh"
+
+    # The SOURCE value itself carries a trailing space in these exact
+    # whole-garbage shapes (confirmed real V1 records). Stripping the
+    # trailing "others" clause down to nothing must not leave that raw
+    # surrounding whitespace sitting on the reverted-to-original fallback.
+    assert clean_person_names("and others ")["cleaned_full_name"] == "and others"
+    assert clean_person_names("and 7 others ")["cleaned_full_name"] == "and 7 others"
+
+
+def test_too_short_fallback_trims_surrounding_whitespace():
+    """Confirmed gap, surfaced by widening the trailing-"others" strip
+    above: clean_full_name's too-short/empty safety net returns the
+    untouched `original` input verbatim, including any raw leading/
+    trailing whitespace -- real V1 records ' a' and 'DRIVER OF LORRY '
+    came back with that whitespace still attached once their content
+    collapsed below the 2-character floor. The safety net exists to avoid
+    guessing at a destructive rewrite, not to preserve incidental
+    whitespace, so it strips that much on its own."""
+    assert clean_person_names(" a")["cleaned_full_name"] == "a"
+    assert clean_person_names("DRIVER OF LORRY ")["cleaned_full_name"] == "DRIVER OF LORRY"
+    assert clean_person_names("A1-X")["cleaned_full_name"] == "A1-X"
+
+
 def test_whole_value_numeric_phone_and_quantity_marked_unidentified():
     """Confirmed gap (V1/V2 edge-case audit, real V2 persons_source
     records): a bare number, a 10-digit phone number, or a digit+unit
@@ -1601,6 +1678,9 @@ def main():
     check("dangling relationship marker stripped", test_dangling_relationship_marker_stripped_even_without_relative_name)
     check("bare numeric list prefix stripped", test_bare_numeric_list_prefix_stripped)
     check("accused code variants stripped", test_accused_code_variants_stripped)
+    check("accused code hyphen name variant stripped", test_accused_code_hyphen_name_variant_stripped)
+    check("accused code dot/comma and trailing others stripped", test_accused_code_dot_comma_and_trailing_others_stripped)
+    check("too-short fallback trims surrounding whitespace", test_too_short_fallback_trims_surrounding_whitespace)
     check("accused person label stripped", test_accused_person_label_stripped)
     check("role phrase in parens extracted and stripped", test_role_phrase_in_parens_extracted_and_stripped)
     check("role-only whole value marked unidentified", test_role_only_whole_value_marked_unidentified)

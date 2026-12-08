@@ -367,11 +367,13 @@ _ACCUSED_LABEL_RE = re.compile(
 _BARE_NUMERIC_PREFIX_RE = re.compile(r"^\s*0*\d{1,2}\s*[.)]{1,2}\s*")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[-\s]?)?[6-9]\d{9}(?!\d)")
 # Accused-number prefix separated from the name by a hyphen instead of
-# ")"/"."/":"/whitespace -- "A1-Gantala Konda", "A-2-Ramesh Kumar".
-# Requires a LETTER immediately after the hyphen so a digit ("A1-25") or
-# nothing plausible left behind never gets guessed at here -- see
-# _strip_noise's own comment at its call site.
-_ACODE_HYPHEN_NAME_RE = re.compile(r"^A-?\d+-(?=[A-Za-z])", re.IGNORECASE)
+# ")"/"."/":"/whitespace -- "A1-Gantala Konda", "A-2-Ramesh Kumar", and
+# (confirmed real V1 record, person_id 203202714002534001) the same hyphen
+# with a space before the name -- "A2- Bommili Mahesh". Requires a LETTER
+# after the hyphen (whitespace in between is allowed and consumed) so a
+# digit ("A1-25") or nothing plausible left behind never gets guessed at
+# here -- see _strip_noise's own comment at its call site.
+_ACODE_HYPHEN_NAME_RE = re.compile(r"^A-?\d+-\s*(?=[A-Za-z])", re.IGNORECASE)
 
 
 def _strip_noise(name):
@@ -403,9 +405,13 @@ def _strip_noise(name):
     # Leading accused-code reference on a SINGLE accused's own name only
     # ("A-1: Cheekati Srinivas", "A5:Somnath") -- now also matching a bare
     # trailing colon, which the original pattern's [)\.\s] class missed.
+    # Also matches a "." separator between the "A" and the number instead
+    # of "-" ("A.1 Shiva sonkar", confirmed real V1 record, person_id
+    # 202903114018767001), and a trailing comma terminator ("A-3,
+    # Devasahayam Durga Prasad", person_id 202403614007434003).
     # A code appearing mid-string is left alone: that is multi_accused.py's
     # multi-person-pack evidence, never this module's concern.
-    name = re.sub(r"^A-?\d+[)\.:\s]+", "", name, flags=re.IGNORECASE)
+    name = re.sub(r"^A[-.]?\d+[)\.:,\s]+", "", name, flags=re.IGNORECASE)
     # Same accused-number prefix, but separated from the name by a
     # hyphen instead of ")"/"."/":"/whitespace -- "A1-Gantala Konda"
     # (confirmed real V1 record, 7 occurrences). Only matches when a
@@ -414,7 +420,27 @@ def _strip_noise(name):
     # clean_full_name's own empty/too-short safety net to fall back on,
     # rather than guessed at here.
     name = _ACODE_HYPHEN_NAME_RE.sub("", name)
-    name = re.sub(r"\s+and\s+others\s*$", "", name, flags=re.IGNORECASE)
+    # Trailing group-size noise -- "... and others", and (confirmed real
+    # V1 record, person_id 202903114018767001) the "and"-less "... 3
+    # others" shorthand. Each branch requires a real, mandatory separator
+    # (a comma, start-of-string, or whitespace before "and"/"an"/"&")
+    # immediately before the connector/count -- NOT optional -- so the
+    # match can never start mid-word: an earlier, looser version of this
+    # matched the "and" inside "Kamiland Others" or "Singhand others" and
+    # mangled the name down to "Kamil"/"...Singh". "^" is allowed (as well
+    # as whitespace) ahead of the connector so a value that is NOTHING but
+    # "and 7 others" collapses entirely rather than leaving the bare
+    # connector word "and"/"an" behind as a fake identified name. A count
+    # WORD instead of a digit ("and two others") is deliberately left
+    # completely untouched rather than partially stripped, since dropping
+    # only " others" would leave a dangling "and two" fragment behind.
+    name = re.sub(
+        r"(?:\s*,\s*(?:\d+\s*)?"
+        r"|(?:^|\s+)(?:and|an|&)\s*(?:\d+\s*)?"
+        r"|\s+\d+\s*"
+        r")\bothers?\b\s*$",
+        "", name, flags=re.IGNORECASE,
+    )
     name = re.sub(r"\s*\([^)]*receiver[^)]*\)\s*", "", name, flags=re.IGNORECASE)
     name = re.sub(r"\s*\([^)]*drug\s+peddler[^)]*\)\s*", "", name, flags=re.IGNORECASE)
     name = re.sub(r"\s*owner\s+of\s+(bolero\s+)?vehicle.*$", "", name, flags=re.IGNORECASE)
@@ -455,7 +481,13 @@ def clean_full_name(full_name):
     full_name = re.sub(r",?\s*H/No\.?\s*[\d\-\s]+", "", full_name, flags=re.IGNORECASE)
     full_name = _strip_noise(full_name)
     if not full_name or len(full_name) < 2:
-        return original
+        # Confirmed real V1 records ("and others ", "and 7 others " --
+        # trailing space in the SOURCE value): the new wider trailing-
+        # "others" strip above can now consume a whole-garbage value down
+        # to nothing, landing here. `original` is the untouched input
+        # captured before any trimming at all, so a raw surrounding-
+        # whitespace artifact survives unless stripped here too.
+        return original.strip()
     return full_name
 
 
