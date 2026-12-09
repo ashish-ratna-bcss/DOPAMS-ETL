@@ -287,7 +287,14 @@ def run_backfill(
                 do_accused=accused,
                 stop_check=_stop_check,
             )
-            conn.commit()
+            # run_per_fir_ai_backfill may have reconnected internally after a
+            # mid-run connection death (its own local `conn`, not this one) --
+            # this `conn` can be stale in that case, so don't let a failed
+            # commit on it take down the whole run.
+            try:
+                conn.commit()
+            except Exception as exc:
+                print(f"[ai-backfill] commit skipped (connection unhealthy): {exc}", flush=True)
             summary["drugs"] = stats.get("drugs")
             summary["accused"] = stats.get("accused")
             summary["per_fir_status"] = stats.get("status")

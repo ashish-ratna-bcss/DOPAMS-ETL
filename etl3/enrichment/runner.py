@@ -1308,6 +1308,42 @@ def _finalize_drug_extraction(conn, run_id, crime_id, source_system, parsed, row
     }
 
 
+def _run_with_db_heartbeat(conn, fn, *args, heartbeat_sec=30, **kwargs):
+    """Run fn(*args, **kwargs) in a background thread while pinging conn.
+
+    A single Ollama call can block the calling thread for minutes with zero
+    DB traffic. Production has seen that connection die mid-call ("SSL
+    connection has been closed unexpectedly") even though OS-level TCP
+    keepalives stay active the whole time -- an earlier probe that survived
+    15+ idle minutes was, in hindsight, also issuing a real query every 15s,
+    so it never actually tested a connection with no application-level
+    traffic at all. Real query traffic during the wait is cheap insurance
+    against whatever in the path only treats that as "alive".
+    """
+    result_box: dict = {}
+
+    def _target():
+        try:
+            result_box["value"] = fn(*args, **kwargs)
+        except BaseException as exc:  # re-raised on the caller's thread below
+            result_box["error"] = exc
+
+    thread = threading.Thread(target=_target, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(timeout=heartbeat_sec)
+        if thread.is_alive():
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                conn.commit()
+            except Exception:
+                pass  # a truly dead conn surfaces to the caller as usual below
+    if "error" in result_box:
+        raise result_box["error"]
+    return result_box["value"]
+
+
 def process_drug_for_crime(
     conn,
     run_id,
@@ -1335,8 +1371,9 @@ def process_drug_for_crime(
         return {"outcome": "paused_ollama", "digest": digest}
     source_module = "fir" if source_system == "V1" else "crimes"
     try:
-        parsed, attempts, raw_response = extract_with_retry(
-            client, text, max_retries=settings.get("max_retries", 1),
+        parsed, attempts, raw_response = _run_with_db_heartbeat(
+            conn, extract_with_retry, client, text,
+            max_retries=settings.get("max_retries", 1),
         )
     except AIExtractionError as exc:
         record_ai_attempt(
@@ -1421,7 +1458,8 @@ def process_accused_ai_for_crime(
                     "records": work,
                 }
             try:
-                parsed, attempts, raw_response = extract_accused_with_retry(
+                parsed, attempts, raw_response = _run_with_db_heartbeat(
+                    conn, extract_accused_with_retry,
                     accused_client, text, roster, allowed_ids, allowed_codes,
                     max_retries=settings.get("max_retries", 1),
                 )
@@ -1913,7 +1951,24 @@ def run_per_fir_ai_backfill(
                 accused_budget=accused_budget,
             )
             if _handle_result(result):
-                raise RuntimeError(f"database unusable after crime_id={crime_id}")
+                # This crime's own connection died (most often: it sat idle
+                # through a slow Ollama call -- see _run_with_db_heartbeat).
+                # That's local to this one item, not evidence the database
+                # is unreachable, so reconnect and keep scanning the rest of
+                # the backlog rather than aborting the whole run over one
+                # bad crime -- previously the production trap where the
+                # scheduler's "newest-first" order kept putting the same
+                # poison-pill crime first and the run died there every cycle.
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = connections.get_unified_connection()
+                print(
+                    f"[ai-per-fir] reconnected after crime_id={crime_id} "
+                    "(prior connection unusable); continuing",
+                    flush=True,
+                )
     else:
         # Parallel FIR workers: each opens its own write connection.
         # Sliding window: at most ``parallel`` FIRs in flight; pause/stop
@@ -1985,10 +2040,12 @@ def run_per_fir_ai_backfill(
                     stopped = True
                     halt.set()
                     continue
-                if _handle_result(result):
-                    paused = True
-                    halt.set()
-                    continue
+                # db_dead is scoped to this one crime's own connection (each
+                # worker opens/closes a fresh one per crime below), not
+                # evidence the database is unreachable -- don't let one bad
+                # item halt the whole run. Only a genuine Ollama-health pause
+                # (result["paused"]) should stop scheduling new work.
+                _handle_result(result)
                 if paused:
                     halt.set()
                     continue

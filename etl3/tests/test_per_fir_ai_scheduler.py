@@ -203,34 +203,58 @@ def test_drug_failure_still_attempts_accused():
     assert conn.commits >= 1
 
 
-def test_db_unusable_after_drug_failure_aborts():
-    conn = FakeConn(usable=False)
-    facts = {"C1": ("V2", "brief facts long enough here")}
-    by_crime = {"C1": [_accused_rec("a1")]}
+def test_db_unusable_after_drug_failure_reconnects_and_continues():
+    """One crime's dead connection must not abort the whole backlog run.
 
-    with mock.patch.object(R, "_pairs", return_value=[("C1",)]), \
+    Production trap this covers: the per-fir scheduler's "newest-first"
+    order kept putting the same poison-pill crime first; because its
+    connection died while recording the failure, that item never reached
+    its 3-strikes give-up threshold, and the run used to abort at that same
+    crime every restart cycle with zero progress on the rest of the
+    backlog. The scheduler should instead reconnect and keep going.
+    """
+    conn = FakeConn(usable=True)
+    reconnected = FakeConn(usable=True)
+    facts = {
+        "C1": ("V2", "brief facts long enough here"),
+        "C2": ("V2", "other brief facts long enough here"),
+    }
+    by_crime = {
+        "C1": [_accused_rec("a1", crime_id="C1")],
+        "C2": [_accused_rec("a2", crime_id="C2")],
+    }
+
+    def flaky_drug(c, _run_id, crime_id, *_a, **_k):
+        if crime_id == "C1":
+            c._usable = False
+            raise RuntimeError("ssl connection closed")
+        return {"outcome": "success", "digest": "d"}
+
+    def ok_accused(*args, **kwargs):
+        return {"outcome": "success", "rows": [], "records": args[2]}
+
+    with mock.patch.object(R, "_pairs", return_value=[("C1",), ("C2",)]), \
             mock.patch.object(R, "_brief_facts", return_value=facts), \
             mock.patch.object(R, "_load_accused_by_crime", return_value=by_crime), \
             mock.patch.object(R, "_ai_already_settled", return_value=False), \
-            mock.patch.object(
-                R, "process_drug_for_crime",
-                side_effect=RuntimeError("ssl connection closed"),
-            ), \
-            mock.patch.object(R, "process_accused_ai_for_crime") as accused_proc, \
+            mock.patch.object(R, "process_drug_for_crime", side_effect=flaky_drug), \
+            mock.patch.object(R, "process_accused_ai_for_crime", side_effect=ok_accused) as accused_proc, \
+            mock.patch.object(R.connections, "get_unified_connection", return_value=reconnected), \
             mock.patch.object(R, "apply_v1_code_type_and_ccl_numbering", side_effect=lambda r, t: r), \
             mock.patch.object(R, "build_roster_for_prompt", return_value=[]):
-        try:
-            R.run_per_fir_ai_backfill(
-                conn, "run-3", kb_items=[],
-                drug_client=mock.Mock(), accused_client=mock.Mock(),
-                settings=SETTINGS,
-            )
-            raised = False
-        except RuntimeError:
-            raised = True
+        stats = R.run_per_fir_ai_backfill(
+            conn, "run-3", kb_items=[],
+            drug_client=mock.Mock(), accused_client=mock.Mock(),
+            settings=SETTINGS,
+        )
 
-    assert raised
-    accused_proc.assert_not_called()
+    assert stats["drugs"]["failed"] == 1
+    assert stats["drugs"]["success"] == 1
+    # C1's own db_dead skips its accused pass, but C2 was still reached
+    # after reconnecting -- the failure didn't abort the rest of the run.
+    assert [c.args[1] for c in accused_proc.call_args_list] == ["C2"]
+    assert conn.closed >= 1
+    assert reconnected.commits >= 1
 
 
 def test_restart_skips_settled_both_types():
