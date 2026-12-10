@@ -170,6 +170,16 @@ def run_media_consolidation(conn, consolidation_run_id: str) -> dict:
                 current_as_of=source_modified_at or source_created_at,
                 observation_id=observation_id,
             )
+            if i % 5000 == 0:
+                # writer.add() is pure in-memory work -- on a large source
+                # (V2 file_media_bookkeeping, 180k+ rows) this loop can run
+                # long enough with zero DB traffic that the connection gets
+                # silently dropped before flush() ever runs its first
+                # chunk (same root cause as the chunked-flush fix's own
+                # docstring: `SSL connection has been closed unexpectedly`).
+                # A cheap periodic probe keeps the session alive.
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
             if i % 10000 == 0 or i == len(rows):
                 print(
                     f"media_consolidate progress {source_system}: {i}/{len(rows)}",
