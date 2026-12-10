@@ -832,7 +832,12 @@ def _ollama_chat(
     import time
 
     fmt = response_format if response_format is not None else "json"
-    options = {"temperature": 0}
+    # repeat_penalty: greedy decoding (temperature=0) with Ollama's default
+    # of no penalty (1.0) lets the model fall into a token-repetition loop
+    # with no way out on some inputs. A modest penalty breaks that without
+    # meaningfully hurting legitimate repeated tokens (e.g. JSON keys that
+    # recur once per accused record).
+    options = {"temperature": 0, "repeat_penalty": 1.1}
     num_predict = num_predict_override if num_predict_override is not None else _num_predict_limit()
     if num_predict is not None:
         options["num_predict"] = num_predict
