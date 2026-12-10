@@ -252,8 +252,12 @@ def resolve_drug_category(primary_name: Optional[str]):
         return "Stimulant"
     if name in ("alprazolam", "nitrazepam", "diazepam", "clonazepam", "zolpidem"):
         return "Sedative/Benzodiazepine"
-    if name in ("lsd", "ketamine"):
+    if name in ("lsd", "ketamine", "dmt"):
         return "Hallucinogen"
+    if name in ("khat", "synthetic cathinones"):
+        return "Stimulant"
+    if name in ("ghb", "pregabalin"):
+        return "Sedative/Benzodiazepine"
     return "Other"
 
 
