@@ -56,7 +56,7 @@ from etl3.merger import current_state as cs
 
 DRUG_COLUMNS = [
     "extraction_id", "crime_id", "source_system", "provenance", "source_record_id",
-    "raw_drug_name", "primary_drug_name", "drug_form", "drug_category",
+    "raw_drug_name", "primary_drug_name", "drug_form", "drug_category", "drug_origin",
     "raw_quantity", "raw_unit", "weight_g", "weight_kg", "volume_ml", "volume_l",
     "count_total", "seizure_worth", "is_commercial", "confidence_score", "kb_match_tier",
     "input_hash",

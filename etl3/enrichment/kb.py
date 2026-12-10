@@ -10,6 +10,10 @@ Historical resolve_primary_drug_name tiers (brief_facts_ai):
 category_group on drug_categories is KB metadata and is NOT the enrichment
 drug_category label (Cannabis/Opioid/...). That map lives in rules.py.
 
+drug_origin (Natural/Synthetic/Semi-Synthetic) is a separate client taxonomy
+loaded from kb.drug_origins keyed by standard_name — also distinct from
+pharmacological drug_category.
+
 Static etl3/enrichment/drug_mappings.json is a supplementary alias file.
 Precedence (documented, deterministic):
   1. kb.drug_categories (verified rows) for exact/substring/trgm
@@ -57,7 +61,8 @@ def load_static_mappings(path=None):
 class DrugKB:
     """In-memory exact/substring lookup plus optional SQL trigram fallback."""
 
-    def __init__(self, lookup_items, ignore_terms=None, conn=None, static_extras=None):
+    def __init__(self, lookup_items, ignore_terms=None, conn=None, static_extras=None,
+                 origins=None):
         # preserve insertion order for substring first-match-wins
         self.items = list(lookup_items or [])
         self.lookup = {}
@@ -73,6 +78,16 @@ class DrugKB:
         self.ignore_compact = {compact(t) for t in self.ignore if compact(t)}
         self.conn = conn
         self.static_extras = list(static_extras or [])
+        # standard_name (exact) -> Natural | Synthetic | Semi-Synthetic
+        self.origins = {
+            str(name): origin
+            for name, origin in (origins or {}).items()
+            if name is not None and str(name).strip() and origin
+        }
+        self._origins_lower = {
+            str(name).lower().strip(): origin
+            for name, origin in self.origins.items()
+        }
 
     def is_ignored(self, name) -> bool:
         """True when name (raw or primary) is on kb.drug_ignore_list."""
@@ -87,6 +102,17 @@ class DrugKB:
         if c and c in self.ignore_compact:
             return True
         return False
+
+    def resolve_origin(self, primary_name):
+        """Return Natural/Synthetic/Semi-Synthetic for a resolved primary, else None."""
+        if primary_name is None:
+            return None
+        text = str(primary_name).strip()
+        if not text:
+            return None
+        if text in self.origins:
+            return self.origins[text]
+        return self._origins_lower.get(text.lower())
 
     def fuzzy_match(self, raw_drug_name):
         if self.conn is None or not raw_drug_name or not str(raw_drug_name).strip():
@@ -125,8 +151,9 @@ def load_kb(path=None):
 
 
 def load_drug_kb(conn, include_static_extras=True) -> DrugKB:
-    """Load verified KB rows + ignore list from kb schema on the unified DB."""
+    """Load verified KB rows + ignore list + origins from kb schema on the unified DB."""
     items = []
+    origins = {}
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -139,6 +166,14 @@ def load_drug_kb(conn, include_static_extras=True) -> DrugKB:
         items = [(r[0], r[1]) for r in cur.fetchall()]
         cur.execute("SELECT term FROM kb.drug_ignore_list ORDER BY id")
         ignore = [r[0] for r in cur.fetchall()]
+        cur.execute(
+            """
+            SELECT standard_name, drug_origin
+            FROM kb.drug_origins
+            ORDER BY standard_name
+            """
+        )
+        origins = {r[0]: r[1] for r in cur.fetchall()}
 
     static_extras = []
     if include_static_extras:
@@ -153,7 +188,10 @@ def load_drug_kb(conn, include_static_extras=True) -> DrugKB:
             static_extras.append((key, standard))
             items.append((key, standard))
 
-    return DrugKB(items, ignore_terms=ignore, conn=conn, static_extras=static_extras)
+    return DrugKB(
+        items, ignore_terms=ignore, conn=conn, static_extras=static_extras,
+        origins=origins,
+    )
 
 
 def compare_static_mappings(conn, path=None):

@@ -404,6 +404,9 @@ def _drug_row(extraction_id, crime_id, source_system, provenance, source_record_
         "primary_drug_name": primary,
         "drug_form": measured["drug_form"],
         "drug_category": resolve_drug_category(primary),
+        "drug_origin": (
+            drug_kb_obj.resolve_origin(primary) if drug_kb_obj is not None else None
+        ),
         "raw_quantity": qty,
         "raw_unit": measured["raw_unit"],
         "weight_g": measured["weight_g"],
@@ -551,6 +554,7 @@ def _unidentified_substance_row(extraction_id, crime_id, source_system, source_r
         "primary_drug_name": drug_kb.UNIDENTIFIED_SUBSTANCE,
         "drug_form": measured["drug_form"],
         "drug_category": resolve_drug_category(drug_kb.UNIDENTIFIED_SUBSTANCE),
+        "drug_origin": None,
         "raw_quantity": _num(quantity),
         "raw_unit": measured["raw_unit"],
         "weight_g": measured["weight_g"],

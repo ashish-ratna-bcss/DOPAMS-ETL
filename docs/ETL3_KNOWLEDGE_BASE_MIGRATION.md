@@ -22,7 +22,8 @@ Parallel enhanced ETL-3 database:
 ```
 dopams_cctns_v2
 ├── public   → unified + enrichment + ETL control tables
-└── kb       → drug_categories, drug_ignore_list, geo_reference, geo_countries
+└── kb       → drug_categories, drug_ignore_list, drug_origins,
+               geo_reference, geo_countries
 ```
 
 Rules enforced:
@@ -91,10 +92,21 @@ LIMIT 1;
 - Exact match on resolved `primary_drug_name` (lower/trim)
 - Never substring-matched against raw text (historical safety rule)
 
-### `category_group` vs enrichment `drug_category`
+### Three distinct “category” concepts
 
-`kb.drug_categories.category_group` is **not** the Cannabis/Opioid/… label.
-Those labels come from `etl3/enrichment/rules.py` → `resolve_drug_category`.
+| Concept | Where | Values | Role |
+|---|---|---|---|
+| `category_group` | `kb.drug_categories` | legacy family labels (often ≈ standard_name) | KB metadata only |
+| `drug_category` | `drug_extractions` via `rules.resolve_drug_category` | Cannabis / Opioid / Stimulant / Sedative/Benzodiazepine / Hallucinogen / Other / Unidentified | pharmacological class |
+| `drug_origin` | `kb.drug_origins` → `drug_extractions.drug_origin` | Natural / Synthetic / Semi-Synthetic | client origin taxonomy |
+
+`kb.drug_categories.category_group` is **not** the Cannabis/Opioid/… label and is
+**not** Natural/Synthetic/Semi-Synthetic. Pharmacological labels come from
+`etl3/enrichment/rules.py` → `resolve_drug_category`. Origin labels are seeded
+in `kb.drug_origins` (migration `023_drug_origins.sql`) keyed by `standard_name`
+and loaded by `DrugKB.resolve_origin`. Unmapped standards (e.g. Unidentified
+Substance, RAW MATERIALS) stay NULL. NDPS small/commercial quantity thresholds
+remain in `rules.py` (`COMMERCIAL_QUANTITY_*`), not in the KB.
 
 ### Geography / domicile
 
@@ -162,6 +174,7 @@ Default `.env` keeps `ETL3_AI_ENABLED=0` until a bounded backfill is intentional
 | Artifact | Role |
 |---|---|
 | `etl3/migrations/013_kb_schema.sql` | Create `kb` + tables + indexes + `pg_trgm` |
+| `etl3/migrations/023_drug_origins.sql` | `kb.drug_origins` + `drug_extractions.drug_origin` seed |
 | `etl3/migrations/014_accused_status_width.sql` | Widen `accused_enrichment.status` for real CCTNS text |
 | `etl3/migrations/migrate_kb_from_dev2.py` | Fail-closed copy from `dev-2` → `kb` |
 | `etl3/enrichment/kb.py` | DB-backed DrugKB + static extras |

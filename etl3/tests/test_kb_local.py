@@ -56,7 +56,8 @@ def test_kb_schema_isolation():
                 SELECT table_schema, table_name
                 FROM information_schema.tables
                 WHERE table_name IN (
-                    'drug_categories','drug_ignore_list','geo_reference','geo_countries'
+                    'drug_categories','drug_ignore_list','drug_origins',
+                    'geo_reference','geo_countries'
                 )
                 ORDER BY 1,2
                 """
@@ -65,7 +66,8 @@ def test_kb_schema_isolation():
         assert rows, "KB tables missing"
         assert all(schema == "kb" for schema, _ in rows), rows
         assert {t for _, t in rows} == {
-            "drug_categories", "drug_ignore_list", "geo_reference", "geo_countries",
+            "drug_categories", "drug_ignore_list", "drug_origins",
+            "geo_reference", "geo_countries",
         }
         with conn.cursor() as cur:
             cur.execute(
@@ -73,7 +75,8 @@ def test_kb_schema_isolation():
                 SELECT 1 FROM pg_views
                 WHERE schemaname='public'
                   AND viewname IN (
-                    'drug_categories','drug_ignore_list','geo_reference','geo_countries'
+                    'drug_categories','drug_ignore_list','drug_origins',
+                    'geo_reference','geo_countries'
                   )
                 """
             )
