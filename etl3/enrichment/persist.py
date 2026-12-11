@@ -129,7 +129,14 @@ def record_ai_attempt(
     validation_status=None,
     validation_errors=None,
 ):
-    """Persist one AI attempt. Does not store full source text (use input_hash)."""
+    """Persist one AI attempt. Does not store full source text (use input_hash).
+
+    attempt_count is the number of tries made in *this* call; on conflict it
+    accumulates onto whatever was already stored for this (crime_id,
+    input_hash, status), so repeated timeout/error attempts across separate
+    cron cycles actually add up toward the 3-strikes give-up threshold in
+    _ai_already_settled instead of resetting to the latest call's count.
+    """
     # Bound raw response to keep the audit table manageable.
     if raw_response is not None:
         raw_response = str(raw_response)
@@ -144,7 +151,7 @@ def record_ai_attempt(
                  validation_status, validation_errors)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (crime_id, input_hash, status) DO UPDATE SET
-                attempt_count = EXCLUDED.attempt_count,
+                attempt_count = ai_extraction_attempts.attempt_count + EXCLUDED.attempt_count,
                 error_message = EXCLUDED.error_message,
                 model = EXCLUDED.model,
                 source_system = COALESCE(EXCLUDED.source_system, ai_extraction_attempts.source_system),

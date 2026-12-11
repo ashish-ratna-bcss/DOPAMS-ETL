@@ -1124,12 +1124,15 @@ def extract_with_retry(client, brief_facts: str, max_retries: int = 1):
         except AIExtractionError as exc:
             if getattr(exc, "raw_response", None) is None and raw:
                 exc.raw_response = raw
+            exc.attempts = attempts
             last = exc
             if _is_oom_error(str(exc)):
                 # Do not burn the GPU with immediate retries on OOM.
-                raise AIExtractionError(
+                oom_exc = AIExtractionError(
                     "error", f"oom_non_retryable: {exc}", raw_response=exc.raw_response,
-                ) from exc
+                )
+                oom_exc.attempts = attempts
+                raise oom_exc from exc
             retryable = exc.status in ("timeout", "error") or _is_malformed_json_error(exc)
             if retryable and transient_failures < max_retries:
                 _retry_sleep(transient_failures)
@@ -1162,11 +1165,14 @@ def extract_accused_with_retry(client, brief_facts, roster, allowed_accused_ids,
         except AIExtractionError as exc:
             if getattr(exc, "raw_response", None) is None and raw:
                 exc.raw_response = raw
+            exc.attempts = attempts
             last = exc
             if _is_oom_error(str(exc)):
-                raise AIExtractionError(
+                oom_exc = AIExtractionError(
                     "error", f"oom_non_retryable: {exc}", raw_response=exc.raw_response,
-                ) from exc
+                )
+                oom_exc.attempts = attempts
+                raise oom_exc from exc
             retryable = exc.status in ("timeout", "error") or _is_malformed_json_error(exc)
             if retryable and transient_failures < max_retries:
                 _retry_sleep(transient_failures)
